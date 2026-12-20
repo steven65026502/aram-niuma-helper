@@ -1,0 +1,7 @@
+# 執行紀錄（裡面有其他玩家的名字）
+niuma.log
+# 舊的啟動捷徑備份
+startup-backup/
+# 舊版英雄基準，已不用
+champ_profile.json
+__pycache__/
