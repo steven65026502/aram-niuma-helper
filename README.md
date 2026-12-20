@@ -214,3 +214,7 @@ pyinstaller --onefile --noconsole --name NiumaHelper --add-data "champ_profile_v
 - 牛馬小幫手不是 Riot Games 的官方產品，也沒有得到 Riot Games 的認可或贊助。英雄聯盟（League of Legends）是 Riot Games, Inc. 的商標。
 - 使用風險自負：作者不保證程式沒有錯誤，也不負責因為使用它造成的任何損失，包括帳號被處罰。
 - 評價是用戰績算出來的參考，請不要拿來嘲笑或騷擾其他玩家。
+
+## 授權
+
+[MIT 授權](LICENSE)：可以自由使用、修改、再發布，只要保留原作者的名字和授權文字。程式不提供任何保證。
