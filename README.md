@@ -51,7 +51,7 @@ Windows 用，約 12 MB，不用安裝。
 在設定視窗取消勾選「開機自動啟動」，按「儲存」，再打開設定視窗按「關閉小幫手」。最後把 exe 和旁邊的 `niuma.log`、`niuma_learned.json`、`niuma_settings.json` 刪掉就好，沒有安裝其他東西。
 
 **有問題或建議？**
-到 [Issues](https://github.com/steven65026502/aram-niuma-helper/issues) 回報，附上 `niuma.log` 最後幾行會比較好查。紀錄檔裡有隊友的遊戲名稱，貼上來之前可以先遮掉。
+點[這裡回報](https://github.com/steven65026502/aram-niuma-helper/issues/new/choose)，選「回報問題」或「建議」，照著欄位填就好。需要一個免費的 GitHub 帳號。
 
 ## 免責聲明
 

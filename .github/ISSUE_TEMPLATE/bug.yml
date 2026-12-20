@@ -1,0 +1,31 @@
+name: 回報問題
+description: 程式打不開、選角沒跳出評價、分數看起來怪怪的…
+title: "[問題] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: 謝謝回報！照下面填就好，看不懂的欄位留空也沒關係。
+  - type: textarea
+    id: what
+    attributes:
+      label: 發生了什麼事？
+      description: 例如：進選角沒有跳出評價、雙擊 exe 沒反應、分數看起來怪怪的
+      placeholder: 我進大亂鬥選角後，等了 30 秒都沒有跳出小視窗…
+    validations:
+      required: true
+  - type: dropdown
+    id: version
+    attributes:
+      label: 用的是哪一版？
+      description: 再雙擊一次 exe，設定視窗的標題有寫，例如「牛馬小幫手 v1.3」
+      options:
+        - v1.3
+        - v1.2 或更舊
+        - 不知道
+  - type: textarea
+    id: log
+    attributes:
+      label: 紀錄檔最後幾行（可以不填）
+      description: 再雙擊一次 exe，在設定視窗按「打開紀錄檔」，複製最後 20 行貼上來。裡面有隊友的遊戲名稱，可以先改成「玩家A」這樣。
+      render: text

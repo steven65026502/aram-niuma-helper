@@ -1,0 +1,12 @@
+name: 建議
+description: 想要新功能、覺得哪裡可以更好
+title: "[建議] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: 你的建議
+      placeholder: 希望小視窗可以…
+    validations:
+      required: true
