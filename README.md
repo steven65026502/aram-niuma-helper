@@ -11,7 +11,35 @@
 - 只使用英雄聯盟用戶端本機的 LCU API，不讀寫遊戲記憶體。
 - 訊息發在選角聊天室，**隊友看得到**。
 
-## 安裝與使用
+## 下載與使用
+
+**[⬇ 下載 NiumaHelper.exe](https://github.com/steven65026502/aram-niuma-helper/releases/latest/download/NiumaHelper.exe)**（約 9 MB，Windows 用）
+
+1. 把 `NiumaHelper.exe` 放到你想放的資料夾，例如桌面或「文件」。
+2. 雙擊打開。如果出現「Windows 已保護您的電腦」，點「**其他資訊**」，再點「**仍要執行**」。沒有數位簽章的程式都會這樣。
+3. 第一次打開會問「要不要開機自動啟動」，選「是」以後開機就會自己跑。
+4. 看到「牛馬小幫手已啟動」的小視窗就好了，之後照常排大亂鬥。
+
+不用安裝 Python，也不用裝任何東西。
+
+| 想做的事 | 怎麼做 |
+|---|---|
+| 關閉 | 再雙擊一次 exe，選「是」 |
+| 取消開機自動啟動 | Windows「設定 → 應用程式 → 啟動」，把 NiumaHelper 關掉 |
+| 看它做了什麼 | 打開 exe 旁邊的 `niuma.log` |
+
+**佔用空間**
+
+| 項目 | 大小 |
+|---|---|
+| exe 本身 | 8.7 MB |
+| 執行時解壓到暫存資料夾 | 約 19 MB（關閉後自動刪除） |
+| 記憶體 | 約 35 MB |
+| 紀錄檔 `niuma.log` | 每場不到 1 KB |
+
+防毒軟體偶爾會把這類打包的程式誤判成病毒。程式碼全部公開在這裡，可以自己檢查，也可以改用下面的 Python 方式執行。
+
+## 用 Python 執行（開發者）
 
 需要 Windows 和 Python 3.10 以上，只用到標準函式庫，不用另外安裝套件。
 
@@ -22,9 +50,14 @@ python niuma.py --test    # 只算自己最近的戰績，不發訊息
 ```
 
 - 程式的輸出都寫在同資料夾的 `niuma.log`，包括 `--test` 的結果。
-- 同時只能開一個：已經有一個在跑時，再開會直接結束。要用 `--test`，先把常駐的那個關掉。
-- 想登入 Windows 就自動啟動，可以用「工作排程器」新增一個登入時執行 `pythonw niuma.py` 的工作。
+- 同時只能開一個：已經在跑的時候再開一次，會問要不要關閉它。
 - `champ_profile_v2.json` 是每隻英雄的基準資料，要和 `niuma.py` 放在同一個資料夾。
+- 自己打包 exe：
+
+```
+pip install pyinstaller
+pyinstaller --onefile --noconsole --name NiumaHelper --add-data "champ_profile_v2.json;." niuma.py
+```
 
 ## 評分方式
 

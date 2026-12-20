@@ -1,24 +1,95 @@
 # -*- coding: utf-8 -*-
 """選角時把隊友的「牛馬評價 + KDA + 場均傷害/減免/治療/控制」發到選角聊天室。
 只使用英雄聯盟用戶端本機的 LCU API，不讀寫遊戲記憶體。
-用法: python niuma.py          (常駐，每次進選角自動發)
+用法: python niuma.py          (常駐，每次進選角自動發；也可以包成 exe 直接雙擊)
       python niuma.py --test   (只印出自己最近戰績，不發訊息)
+已經在執行時再開一次 = 問要不要關閉它
 """
-import base64, ctypes, json, math, os, re, ssl, subprocess, sys, time, urllib.request
+import base64, ctypes, json, math, os, re, ssl, subprocess, sys, threading, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-# pythonw 沒有視窗，把 print 寫進 niuma.log 才看得到發生什麼事
-LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "niuma.log")
+FROZEN = getattr(sys, "frozen", False)   # 包成 exe 執行時
+APP_DIR = os.path.dirname(sys.executable if FROZEN else os.path.abspath(__file__))
+DATA_DIR = getattr(sys, "_MEIPASS", APP_DIR)   # exe 內附的資料檔解壓縮在這裡
+
+# pythonw / exe 沒有視窗，把 print 寫進 niuma.log 才看得到發生什麼事
+LOG = os.path.join(APP_DIR, "niuma.log")
 _log = open(LOG, "a", encoding="utf-8", buffering=1)
 sys.stdout = sys.stderr = _log
 _print = print
 def print(*a):
     _print(time.strftime("%m-%d %H:%M:%S"), *a)
 
-# 只允許開一個：已經有一個在跑就直接結束
-_mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "niuma_single_instance")
-if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+# ===== 小視窗：讓沒有視窗的程式也看得出有沒有在跑 =====
+TITLE = "牛馬小幫手"
+user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
+user32.MessageBoxW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint]
+user32.MessageBoxTimeoutW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p,
+                                      ctypes.c_uint, ctypes.c_ushort, ctypes.c_uint]
+MB_YESNO, MB_ICONQUESTION, MB_ICONINFORMATION, MB_TOPMOST, IDYES = 0x4, 0x20, 0x40, 0x40000, 6
+
+
+def popup(text, seconds):
+    """跳出小視窗，幾秒後自動關掉 (會等它關掉才回來)"""
+    try:
+        user32.MessageBoxTimeoutW(None, text, TITLE, MB_ICONINFORMATION | MB_TOPMOST, 0, seconds * 1000)
+    except Exception:
+        pass
+
+
+# 只允許開一個：已經有一個在跑，就問要不要關掉它
+_mutex = kernel32.CreateMutexW(None, False, "niuma_single_instance")
+if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+    if user32.MessageBoxW(None, "牛馬小幫手已經在執行中。\n\n要關閉它嗎？", TITLE,
+                          MB_YESNO | MB_ICONQUESTION | MB_TOPMOST) == IDYES:
+        h = kernel32.OpenEventW(0x0002, False, "niuma_quit_event")   # EVENT_MODIFY_STATE
+        if h:
+            kernel32.SetEvent(h)
     sys.exit(0)
+_quit = kernel32.CreateEventW(None, True, False, "niuma_quit_event")
+
+
+def ask_autostart():
+    """exe 第一次打開時問要不要開機自動啟動 (寫在使用者的 Run 登錄，不用管理員；
+    之後可以在 Windows「設定 → 應用程式 → 啟動」關掉)。exe 搬了位置會自動更新路徑"""
+    if not FROZEN:
+        return
+    import winreg
+    run = r"Software\Microsoft\Windows\CurrentVersion\Run"
+    me = f'"{sys.executable}"'
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, run) as k:
+            cur = winreg.QueryValueEx(k, "NiumaHelper")[0]
+    except OSError:
+        cur = None
+    try:
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\NiumaHelper") as k:
+            asked = winreg.QueryValueEx(k, "AskedAutostart")[0]
+    except OSError:
+        asked = 0
+    if cur:
+        if cur != me:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, run, 0, winreg.KEY_SET_VALUE) as k:
+                winreg.SetValueEx(k, "NiumaHelper", 0, winreg.REG_SZ, me)
+        return
+    if asked:
+        return
+    yes = user32.MessageBoxW(None, "要讓牛馬小幫手開機自動啟動嗎？\n\n之後可以在 Windows「設定 → 應用程式 → 啟動」關掉。",
+                             TITLE, MB_YESNO | MB_ICONQUESTION | MB_TOPMOST) == IDYES
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\NiumaHelper") as k:
+        winreg.SetValueEx(k, "AskedAutostart", 0, winreg.REG_DWORD, 1)
+    if yes:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, run, 0, winreg.KEY_SET_VALUE) as k:
+            winreg.SetValueEx(k, "NiumaHelper", 0, winreg.REG_SZ, me)
+        print("已設定開機自動啟動")
+
+
+def nap(sec):
+    """等 sec 秒；期間有人要求關閉 (再點一次程式選「是」) 就結束"""
+    if kernel32.WaitForSingleObject(_quit, int(sec * 1000)) == 0:
+        print("收到關閉要求，結束")
+        popup("牛馬小幫手已關閉。", 3)
+        os._exit(0)
 
 GAMES = 20          # 取最近幾場計算
 SEND_DELAY = 0.6    # 每則訊息間隔秒數
@@ -78,7 +149,7 @@ LEVELS = [(138, "通天代"),   # 前 3%
 # 每隻英雄在大亂鬥裡四項的「平常水準」(build 一次存檔，選角時不用多抓資料)
 #   mu/sd = 這項是同場 10 人平均的幾倍，取對數後的平均/標準差；w = 平常占全隊多少 (當權重)
 try:
-    PROFILE = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "champ_profile_v2.json"),
+    PROFILE = json.load(open(os.path.join(DATA_DIR, "champ_profile_v2.json"),
                              encoding="utf-8"))
 except Exception:
     PROFILE = {"_global": {"mu": [0, 0, 0, 0], "sd": [0.41, 0.46, 1.43, 0.35], "w": [0.2, 0.2, 0.1, 0.2]}}
@@ -314,13 +385,24 @@ def send_team(lcu, done):
 def main():
     test = "--test" in sys.argv
     print("牛馬勝率小幫手啟動，等待英雄聯盟用戶端...")
+    if not test:
+        try:
+            ask_autostart()
+        except Exception as e:
+            print("設定開機自動啟動失敗:", e)
+        # 不擋住主程式：視窗 8 秒後自己關
+        threading.Thread(target=popup, daemon=True, args=(
+            "牛馬小幫手已啟動，在背景執行。\n\n"
+            "・配對成功會自動按接受\n"
+            "・進選角會把隊友評價發到聊天室\n\n"
+            "要關閉：再點一次程式，選「是」。", 8)).start()
     lcu, sent_for, cur_key, done = None, None, None, set()
     while True:
         try:
             if lcu is None:
                 c = find_client()
                 if not c:
-                    time.sleep(15); continue
+                    nap(15); continue
                 lcu = LCU(*c)
                 print("已連上用戶端")
                 if test:
@@ -331,7 +413,7 @@ def main():
             if phase == "ReadyCheck":
                 lcu.req("POST", "/lol-matchmaking/v1/ready-check/accept")
                 print("已自動接受對戰")
-                time.sleep(1)
+                nap(1)
                 continue
             if phase == "ChampSelect":
                 sess = lcu.get("/lol-champ-select/v1/session")
@@ -342,11 +424,11 @@ def main():
                         cur_key, done = key, set()
                     if send_team(lcu, done):
                         sent_for = key  # 全部發完才記住，中途失敗下一輪只補沒發的人
-            time.sleep(2)
+            nap(2)
         except Exception as e:
             print("連線中斷，重新尋找用戶端:", e)
             lcu = None
-            time.sleep(5)
+            nap(5)
 
 
 if __name__ == "__main__":
