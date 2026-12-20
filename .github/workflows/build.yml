@@ -5,6 +5,8 @@
 # 發新版：git tag v1.4 && git push origin v1.4
 #   → 這裡打包好後建立「草稿」Release 並附上 exe，寫好說明再發布。
 # 重新打包已經發布的版本：Actions → 打包 exe → Run workflow，輸入版本 (例如 v1.3)。
+#   沒勾「直接換掉」時只存在這次執行的 Artifacts，可以先下載測試，再自己傳到 Release
+#   (建置證明綁的是檔案內容，誰上傳都一樣能驗證)。
 name: 打包 exe
 
 on:
@@ -15,6 +17,10 @@ on:
       tag:
         description: "要重新打包哪一版 (例如 v1.3)"
         required: true
+      upload:
+        description: "打包好直接換掉 Release 上的 exe"
+        type: boolean
+        default: false
 
 permissions:
   contents: write       # 上傳 exe 到 Release
@@ -45,7 +51,13 @@ jobs:
         with:
           subject-path: dist/NiumaHelper.exe
 
+      - uses: actions/upload-artifact@v7
+        with:
+          name: NiumaHelper-${{ env.TAG }}
+          path: dist/NiumaHelper.exe
+
       - name: 上傳到 Release
+        if: github.event_name == 'push' || inputs.upload
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
