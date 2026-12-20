@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-"""選角時把隊友的「牛馬評價 + KDA + 場均傷害/減免/治療/控制」發到選角聊天室。
+"""大亂鬥選角時算出每位隊友的「牛馬評價 + KDA + 場均傷害/減免/治療/控制」。
+預設只顯示在自己螢幕的小視窗；設定裡可以改成發到選角聊天室。
 只使用英雄聯盟用戶端本機的 LCU API，不讀寫遊戲記憶體。
-用法: python niuma.py          (常駐，每次進選角自動發；也可以包成 exe 直接雙擊)
-      python niuma.py --test   (只印出自己最近戰績，不發訊息)
-已經在執行時再開一次 = 問要不要關閉它
+用法: python niuma.py          (常駐，每次進大亂鬥選角自動算；也可以包成 exe 直接雙擊)
+      python niuma.py --test   (只算自己最近戰績，寫進 niuma.log)
+已經在執行時再開一次 = 打開設定視窗 (改設定或關閉)
 """
-import base64, ctypes, json, math, os, re, ssl, subprocess, sys, threading, time, urllib.request
+import base64, ctypes, json, math, os, queue, re, ssl, subprocess, sys, threading, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 FROZEN = getattr(sys, "frozen", False)   # 包成 exe 執行時
@@ -21,11 +22,25 @@ def print(*a):
     _print(time.strftime("%m-%d %H:%M:%S"), *a)
 
 # ===== 小視窗：讓沒有視窗的程式也看得出有沒有在跑 =====
+VERSION = "1.3"
 TITLE = "牛馬小幫手"
+REPO_URL = "https://github.com/steven65026502/aram-niuma-helper"
+FONT = "Microsoft JhengHei UI"
 user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
+_k32 = ctypes.WinDLL("kernel32", use_last_error=True)   # 要讀 GetLastError 的呼叫用這個
 user32.MessageBoxW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint]
 user32.MessageBoxTimeoutW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p,
                                       ctypes.c_uint, ctypes.c_ushort, ctypes.c_uint]
+_k32.CreateMutexW.restype = ctypes.c_void_p
+_k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+kernel32.CreateEventW.restype = kernel32.OpenEventW.restype = ctypes.c_void_p
+kernel32.CreateEventW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_bool, ctypes.c_wchar_p]
+kernel32.OpenEventW.argtypes = [ctypes.c_uint, ctypes.c_bool, ctypes.c_wchar_p]
+kernel32.SetEvent.argtypes = kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+kernel32.WaitForMultipleObjects.argtypes = [ctypes.c_uint, ctypes.c_void_p, ctypes.c_bool, ctypes.c_uint]
+kernel32.WaitForMultipleObjects.restype = ctypes.c_uint
+user32.GetForegroundWindow.restype = ctypes.c_void_p
+user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
 MB_YESNO, MB_ICONQUESTION, MB_ICONINFORMATION, MB_TOPMOST, IDYES = 0x4, 0x20, 0x40, 0x40000, 6
 
 
@@ -37,60 +52,404 @@ def popup(text, seconds):
         pass
 
 
-# 只允許開一個：已經有一個在跑，就問要不要關掉它
-_mutex = kernel32.CreateMutexW(None, False, "niuma_single_instance")
-if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
-    if user32.MessageBoxW(None, "牛馬小幫手已經在執行中。\n\n要關閉它嗎？", TITLE,
-                          MB_YESNO | MB_ICONQUESTION | MB_TOPMOST) == IDYES:
-        h = kernel32.OpenEventW(0x0002, False, "niuma_quit_event")   # EVENT_MODIFY_STATE
-        if h:
-            kernel32.SetEvent(h)
-    sys.exit(0)
-_quit = kernel32.CreateEventW(None, True, False, "niuma_quit_event")
+def dpi_aware():
+    """高解析度螢幕上視窗字才不會糊"""
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
 
 
-def ask_autostart():
-    """exe 第一次打開時問要不要開機自動啟動 (寫在使用者的 Run 登錄，不用管理員；
-    之後可以在 Windows「設定 → 應用程式 → 啟動」關掉)。exe 搬了位置會自動更新路徑"""
-    if not FROZEN:
-        return
+# ===== 設定：存在 exe (或 niuma.py) 旁邊的 niuma_settings.json =====
+SETTINGS_FILE = os.path.join(APP_DIR, "niuma_settings.json")
+SHOW_MODES = [
+    ("self", "只給自己看：選角時在螢幕上跳小視窗（建議）"),
+    ("chat_numbers", "發到選角聊天室：只發分數和數字，不發等級"),
+    ("chat_full", "發到選角聊天室：完整等級（牛馬、上等馬…）"),
+]
+DEFAULT_SETTINGS = {"show": "self", "auto_accept": True}
+SETTINGS = dict(DEFAULT_SETTINGS)
+
+
+def read_settings():
+    """讀設定檔；還沒設定過 (第一次打開) 回傳 None"""
+    try:
+        with open(SETTINGS_FILE, encoding="utf-8") as f:
+            raw = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    s = dict(DEFAULT_SETTINGS)
+    if raw.get("show") in {m for m, _ in SHOW_MODES}:
+        s["show"] = raw["show"]
+    if isinstance(raw.get("auto_accept"), bool):
+        s["auto_accept"] = raw["auto_accept"]
+    try:
+        x, y = raw["pos"]
+        s["pos"] = [int(x), int(y)]
+    except (KeyError, TypeError, ValueError):
+        pass
+    return s
+
+
+def write_settings(**kw):
+    """只改有給的欄位，其他照舊 (設定視窗和背景的小幫手是兩個程式，都可能寫)"""
+    s = read_settings() or dict(DEFAULT_SETTINGS)
+    s.update(kw)
+    tmp = SETTINGS_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(s, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, SETTINGS_FILE)
+    return s
+
+
+def describe_settings():
+    show = dict(SHOW_MODES)[SETTINGS["show"]].split("：")[0]
+    return f"顯示={show}，自動接受={'開' if SETTINGS['auto_accept'] else '關'}"
+
+
+# ===== 開機自動啟動 (只有 exe 版；寫在使用者的 Run 登錄，不用管理員) =====
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def autostart_path():
     import winreg
-    run = r"Software\Microsoft\Windows\CurrentVersion\Run"
-    me = f'"{sys.executable}"'
     try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, run) as k:
-            cur = winreg.QueryValueEx(k, "NiumaHelper")[0]
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            return winreg.QueryValueEx(k, "NiumaHelper")[0]
     except OSError:
-        cur = None
+        return None
+
+
+def set_autostart(on):
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+        if on:
+            winreg.SetValueEx(k, "NiumaHelper", 0, winreg.REG_SZ, f'"{sys.executable}"')
+        else:
+            try:
+                winreg.DeleteValue(k, "NiumaHelper")
+            except OSError:
+                pass
+    print("開機自動啟動:", "開" if on else "關")
+
+
+def fix_autostart_path():
+    """exe 搬了位置：開機自動啟動的路徑跟著改"""
+    cur = autostart_path()
+    if cur and cur != f'"{sys.executable}"':
+        set_autostart(True)
+
+
+def asked_autostart_before():
+    """v1.0～v1.2 問過「要不要開機自動啟動」的人，不要再預設幫他打勾"""
+    import winreg
     try:
-        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\NiumaHelper") as k:
-            asked = winreg.QueryValueEx(k, "AskedAutostart")[0]
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\NiumaHelper") as k:
+            return bool(winreg.QueryValueEx(k, "AskedAutostart")[0])
     except OSError:
-        asked = 0
-    if cur:
-        if cur != me:
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, run, 0, winreg.KEY_SET_VALUE) as k:
-                winreg.SetValueEx(k, "NiumaHelper", 0, winreg.REG_SZ, me)
+        return False
+
+
+# ===== 設定視窗 =====
+def center(win):
+    win.update_idletasks()
+    w, h = win.winfo_reqwidth(), win.winfo_reqheight()
+    win.geometry(f"+{(win.winfo_screenwidth() - w) // 2}+{(win.winfo_screenheight() - h) // 3}")
+
+
+def settings_dialog(parent, first_run, running):
+    """設定視窗。回傳 {"action": "save" 或 "quit", "show", "auto_accept", "autostart"}；取消回傳 None。
+    first_run: 第一次打開 (按鈕是「開始使用」，按叉叉也照畫面上的選項)
+    running:   小幫手已經在背景跑 (再點一次程式打開的，可以關閉它)"""
+    import tkinter as tk
+    import webbrowser
+    cur = read_settings() or dict(DEFAULT_SETTINGS)
+    win = tk.Toplevel(parent)
+    win.title(f"{TITLE} v{VERSION}")
+    win.resizable(False, False)
+    win.attributes("-topmost", True)
+    f, fb, fs = (FONT, 10), (FONT, 11, "bold"), (FONT, 9)
+    body = tk.Frame(win, padx=18, pady=10)
+    body.pack(fill="both")
+
+    def put(w, **kw):
+        w.pack(anchor="w", **kw)
+        return w
+
+    if running:
+        client = "已偵測到英雄聯盟用戶端" if find_client() else "等待英雄聯盟用戶端開啟"
+        put(tk.Label(body, text=f"● 小幫手執行中，{client}", font=f, fg="#1e8449"), pady=(4, 6))
+    elif first_run:
+        put(tk.Label(body, text="第一次使用，先選一下設定（之後再點一次程式就能改）", font=f), pady=(4, 6))
+    put(tk.Label(body, text="隊友評價要顯示在哪裡？", font=fb), pady=(4, 2))
+    show = tk.StringVar(win, cur["show"])
+    for key, text in SHOW_MODES:
+        put(tk.Radiobutton(body, text=text, variable=show, value=key, font=f), padx=(10, 0))
+    put(tk.Label(body, text="隊友都看得到；被叫牛馬的人可能會檢舉，被罰的是你的帳號。",
+                 font=fs, fg="#b03a2e"), padx=(34, 0))
+    acc = tk.BooleanVar(win, cur["auto_accept"])
+    put(tk.Checkbutton(body, text="配對成功自動按「接受」", variable=acc, font=f), pady=(10, 0))
+    auto = tk.BooleanVar(win, bool(autostart_path()) or (first_run and not asked_autostart_before()))
+    if FROZEN:
+        put(tk.Checkbutton(body, text="開機自動啟動", variable=auto, font=f))
+    put(tk.Label(body, text="這不是 Riot Games 官方工具，使用風險自負。", font=fs, fg="#666"), pady=(12, 0))
+    links = put(tk.Frame(body), pady=(2, 0))
+
+    def link(text, cmd):
+        lb = tk.Label(links, text=text, font=(FONT, 9, "underline"), fg="#2471a3", cursor="hand2")
+        lb.bind("<Button-1>", lambda e: cmd())
+        lb.pack(side="left", padx=(0, 16))
+
+    link("說明與問題回報", lambda: webbrowser.open(REPO_URL))
+    link("打開紀錄檔", lambda: os.path.exists(LOG) and os.startfile(LOG))
+    result = {}
+
+    def done(action):
+        result.update(action=action, show=show.get(), auto_accept=acc.get(), autostart=auto.get())
+        win.destroy()
+
+    btns = tk.Frame(body)
+    btns.pack(fill="x", pady=(14, 4))
+    if first_run:
+        tk.Button(btns, text="開始使用", width=12, font=f, command=lambda: done("save")).pack(side="right")
+        win.protocol("WM_DELETE_WINDOW", lambda: done("save"))
+    else:
+        tk.Button(btns, text="儲存", width=10, font=f, command=lambda: done("save")).pack(side="right")
+        tk.Button(btns, text="取消", width=10, font=f, command=win.destroy).pack(side="right", padx=8)
+        if running:
+            tk.Button(btns, text="關閉小幫手", width=12, font=f, command=lambda: done("quit")).pack(side="left")
+    center(win)
+    win.lift()
+    win.focus_force()
+    parent.wait_window(win)
+    return result or None
+
+
+def apply_settings(res):
+    """把設定視窗的結果存起來"""
+    s = write_settings(show=res["show"], auto_accept=res["auto_accept"])
+    if FROZEN and bool(autostart_path()) != bool(res["autostart"]):
+        try:
+            set_autostart(res["autostart"])
+        except OSError as e:
+            print("設定開機自動啟動失敗:", e)
+    return s
+
+
+# ===== 只允許開一個；再點一次 = 打開設定視窗 (可以改設定或關閉) =====
+MUTEX_NAME, QUIT_EVENT, RELOAD_EVENT = "niuma_single_instance", "niuma_quit_event", "niuma_reload_event"
+_events = []   # [關閉, 重新讀設定]；--test 時是空的
+
+
+def claim_instance():
+    """是第一個開的就回傳 True，並建立「關閉」「重新讀設定」兩個訊號給之後再點的程式用"""
+    global _mutex
+    _mutex = _k32.CreateMutexW(None, False, MUTEX_NAME)
+    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        return False
+    _events[:] = [kernel32.CreateEventW(None, True, False, QUIT_EVENT),
+                  kernel32.CreateEventW(None, False, False, RELOAD_EVENT)]
+    return True
+
+
+def signal(name):
+    h = kernel32.OpenEventW(0x0002, False, name)   # EVENT_MODIFY_STATE
+    if h:
+        kernel32.SetEvent(h)
+        kernel32.CloseHandle(h)
+
+
+def second_instance():
+    """小幫手已經在跑，又點了一次程式"""
+    try:
+        import tkinter as tk
+        dpi_aware()
+        root = tk.Tk()
+        root.withdraw()
+        res = settings_dialog(root, first_run=False, running=True)
+        root.destroy()
+    except Exception as e:
+        print("設定視窗開不起來:", e)
+        yes = user32.MessageBoxW(None, "牛馬小幫手已經在執行中。\n\n要關閉它嗎？", TITLE,
+                                 MB_YESNO | MB_ICONQUESTION | MB_TOPMOST) == IDYES
+        res = {"action": "quit"} if yes else None
+    if not res:
         return
-    if asked:
-        return
-    yes = user32.MessageBoxW(None, "要讓牛馬小幫手開機自動啟動嗎？\n\n之後可以在 Windows「設定 → 應用程式 → 啟動」關掉。",
-                             TITLE, MB_YESNO | MB_ICONQUESTION | MB_TOPMOST) == IDYES
-    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\NiumaHelper") as k:
-        winreg.SetValueEx(k, "AskedAutostart", 0, winreg.REG_DWORD, 1)
-    if yes:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, run, 0, winreg.KEY_SET_VALUE) as k:
-            winreg.SetValueEx(k, "NiumaHelper", 0, winreg.REG_SZ, me)
-        print("已設定開機自動啟動")
+    if res["action"] == "quit":
+        signal(QUIT_EVENT)
+    else:
+        apply_settings(res)
+        signal(RELOAD_EVENT)
+
+
+def startup_text():
+    acc = "・配對成功會自動按接受\n" if SETTINGS["auto_accept"] else ""
+    where = {"self": "・進選角會跳小視窗顯示隊友評價（只有你看得到）",
+             "chat_numbers": "・進選角會把隊友的分數發到聊天室",
+             "chat_full": "・進選角會把隊友評價發到聊天室"}[SETTINGS["show"]]
+    return f"牛馬小幫手已啟動，在背景執行。\n\n{acc}{where}\n\n要改設定或關閉：再點一次程式。"
 
 
 def nap(sec):
-    """等 sec 秒；期間有人要求關閉 (再點一次程式選「是」) 就結束"""
-    if kernel32.WaitForSingleObject(_quit, int(sec * 1000)) == 0:
-        print("收到關閉要求，結束")
-        save_learned()
-        popup("牛馬小幫手已關閉。", 3)
-        os._exit(0)
+    """等 sec 秒；期間有人要求關閉就結束，改了設定就重新讀"""
+    if not _events:
+        time.sleep(sec)
+        return
+    arr = (ctypes.c_void_p * 2)(*_events)
+    end = time.time() + sec
+    while (left := end - time.time()) > 0:
+        r = kernel32.WaitForMultipleObjects(2, arr, False, int(left * 1000))
+        if r == 0:
+            print("收到關閉要求，結束")
+            save_learned()
+            popup("牛馬小幫手已關閉。", 3)
+            os._exit(0)
+        if r != 1:
+            return
+        s = read_settings()
+        if s:
+            SETTINGS.update(s)
+        print("設定已更新:", describe_settings())
+
+
+# ===== 只給自己看的隊友評價小視窗 =====
+LEVEL_COLORS = {"通天代": "#b7950b", "小代": "#7d3c98", "上等馬": "#2471a3", "中等馬": "#1e8449",
+                "下等馬": "#ca6f1e", "牛馬": "#b03a2e", "未知": "#7f8c8d"}
+
+
+class UI:
+    """所有視窗都在這條執行緒裡建立和更新 (tkinter 的視窗只能在建立它的執行緒裡動)"""
+
+    def __init__(self):
+        self.q, self.ok, self.board = queue.Queue(), False, None
+        ready = threading.Event()
+        threading.Thread(target=self._run, args=(ready,), daemon=True).start()
+        ready.wait(15)
+
+    def _run(self, ready):
+        try:
+            import tkinter as tk
+            self.tk = tk
+            self.root = tk.Tk()
+            self.root.withdraw()
+            self.ok = True
+        except Exception as e:
+            print("視窗元件載入失敗:", e)
+            return
+        finally:
+            ready.set()
+        self.root.after(100, self._poll)
+        self.root.mainloop()
+
+    def _poll(self):
+        while True:
+            try:
+                fn, done, box = self.q.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                box.append(fn())
+            except Exception as e:
+                print("視窗錯誤:", e)
+            if done:
+                done.set()
+        self.root.after(100, self._poll)
+
+    def call(self, fn, wait=False):
+        """叫視窗執行緒做事；wait=True 會等它做完並回傳結果"""
+        if not self.ok:
+            return None
+        done, box = (threading.Event() if wait else None), []
+        self.q.put((fn, done, box))
+        if wait:
+            done.wait()
+            return box[0] if box else None
+
+    def board_open(self, total):
+        self.call(lambda: self._board_open(total))
+
+    def board_add(self, name, st):
+        self.call(lambda: self._board_add(name, st))
+
+    def board_close(self):
+        self.call(self._board_close)
+
+    def _board_open(self, total):
+        tk = self.tk
+        if self.board is None:
+            b = self.board = tk.Toplevel(self.root)
+            b.withdraw()
+            b.title(f"{TITLE}｜隊友評價（只有你看得到）")
+            b.attributes("-topmost", True)
+            b.attributes("-toolwindow", True)   # 不佔工作列
+            b.resizable(False, False)
+            b.protocol("WM_DELETE_WINDOW", self._board_close)
+            self.status = tk.Label(b, font=(FONT, 9), fg="#666", anchor="w")
+            self.status.pack(fill="x", padx=10, pady=(8, 2))
+            self.rows = tk.Frame(b)
+            self.rows.pack(fill="both", padx=10, pady=(0, 10))
+            import tkinter.font as tkfont
+            self.minw = tkfont.Font(family=FONT, size=10).measure("字" * 40)
+            b.minsize(self.minw, 0)
+        for w in self.rows.winfo_children():
+            w.destroy()
+        self.total, self.count = total, 0
+        self.status.config(text=f"計算中…（0/{total}）")
+        b = self.board
+        b.update_idletasks()
+        x, y = SETTINGS.get("pos") or (None, None)
+        vx, vy = user32.GetSystemMetrics(76), user32.GetSystemMetrics(77)   # 所有螢幕合起來的範圍
+        vw, vh = user32.GetSystemMetrics(78), user32.GetSystemMetrics(79)
+        if x is None or not (vx <= x < vx + vw - 80 and vy <= y < vy + vh - 60):
+            x, y = b.winfo_screenwidth() - max(b.winfo_reqwidth(), self.minw) - 60, 120   # 預設：螢幕右上
+        b.geometry(f"+{x}+{y}")
+        prev = user32.GetForegroundWindow()
+        b.deiconify()
+        b.lift()
+        b.update_idletasks()
+        if prev:
+            user32.SetForegroundWindow(prev)   # 不要搶走遊戲用戶端的焦點
+
+    def _board_add(self, name, st):
+        if self.board is None:
+            return
+        tk = self.tk
+        label = st["label"] if st else "未知"
+        r = tk.Frame(self.rows)
+        r.pack(fill="x", pady=2)
+        tk.Label(r, text=label, width=6, font=(FONT, 10, "bold"), fg="white",
+                 bg=LEVEL_COLORS.get(label, "#7f8c8d")).pack(side="left")
+        tk.Label(r, text=format_line(name, st, level=False), font=(FONT, 10), anchor="w").pack(side="left", padx=8)
+        self.count += 1
+        self._keep_on_screen()
+        self.status.config(text=f"計算中…（{self.count}/{self.total}）" if self.count < self.total
+                           else "算好了。只有你看得到，不會發到聊天室；遊戲開始會自己關掉。")
+
+    def _keep_on_screen(self):
+        """名字很長、一行變寬時，不要讓右邊跑出螢幕"""
+        b = self.board
+        b.update_idletasks()
+        right = user32.GetSystemMetrics(76) + user32.GetSystemMetrics(78)
+        m = re.match(r"\d+x\d+\+(-?\d+)\+(-?\d+)", b.geometry())
+        if m and int(m.group(1)) + b.winfo_reqwidth() > right:
+            b.geometry(f"+{max(right - b.winfo_reqwidth() - 20, 0)}+{m.group(2)}")
+
+    def _board_close(self):
+        b = self.board
+        if b is None or b.state() == "withdrawn":
+            return
+        m = re.match(r"\d+x\d+\+(-?\d+)\+(-?\d+)", b.geometry())
+        if m:   # 記住位置，下次在同一個地方出現
+            pos = [int(m.group(1)), int(m.group(2))]
+            if pos != SETTINGS.get("pos"):
+                SETTINGS["pos"] = pos
+                try:
+                    write_settings(pos=pos)
+                except OSError:
+                    pass
+        b.withdraw()
 
 GAMES = 20          # 取最近幾場計算
 SEND_DELAY = 0.6    # 每則訊息間隔秒數
@@ -627,18 +986,22 @@ def name_of(lcu, member):
     return member.get("gameName") or f"玩家{member.get('cellId', '?')}"
 
 
-def line_for(lcu, m):
+def format_line(nm, st, level=True):
+    """一位隊友一行。勝率在大亂鬥幾乎是雜訊 (驗證過預測不了任何東西)，改顯示場均實際數字。
+    選角時間短，一行要短：傷=對英雄傷害 坦=減免傷害 補=治療隊友(不是補師就不顯示) 控=控制秒數"""
+    if not st:
+        return ("【未知】" if level else "") + f"{nm} 查無大亂鬥戰績"
+    wan = lambda x: f"{x / 10000:.1f}萬"
+    heal = f" 補{wan(st['heal'])}" if st["heal"] >= 3000 else ""
+    few = f" (只有{st['n']}場)" if st["n"] < GAMES else ""
+    body = (f"{nm} {st['score']:.0f}分 KDA{st['kda']:.1f} "
+            f"傷{wan(st['dmg'])} 坦{wan(st['tank'])}{heal} 控{st['cc']:.0f}秒{few}")
+    return f"【{st['label']}】{body}" if level else body
+
+
+def info_for(lcu, m):
     st = stats_for(lcu, m["puuid"])
-    nm = name_of(lcu, m)
-    if st:
-        # 勝率在大亂鬥幾乎是雜訊 (驗證過預測不了任何東西)，改顯示場均實際數字
-        # 選角時間短，一行要短：場均 傷=對英雄傷害 坦=減免傷害 補=治療隊友(不是補師就不顯示) 控=控制秒數
-        wan = lambda x: f"{x / 10000:.1f}萬"
-        heal = f" 補{wan(st['heal'])}" if st["heal"] >= 3000 else ""
-        few = f" (只有{st['n']}場)" if st["n"] < GAMES else ""
-        return (f"【{st['label']}】{nm} {st['score']:.0f}分 KDA{st['kda']:.1f} "
-                f"傷{wan(st['dmg'])} 坦{wan(st['tank'])}{heal} 控{st['cc']:.0f}秒{few}")
-    return f"【未知】{nm} 查無大亂鬥戰績"
+    return name_of(lcu, m), st
 
 
 def champ_select_conv(lcu):
@@ -648,59 +1011,93 @@ def champ_select_conv(lcu):
     return None
 
 
-def send_team(lcu, done):
-    """5 個隊友同時算，誰先算好就先發誰。done 記錄這場已經發過的人，重試時不會重複發。
-    全部發完回傳 True。"""
+def queue_is_aram(lcu):
+    """這場選角是不是大亂鬥 (只在大亂鬥動作)。問不到回傳 None，等一下再問"""
+    try:
+        q = (lcu.get("/lol-gameflow/v1/session") or {}).get("gameData", {}).get("queue", {})
+    except Exception:
+        return None
+    mode = q.get("gameMode")
+    if not mode:
+        return None
+    adopt_mode(mode, q.get("mapId"))   # 沒看過的大亂鬥模式也自動加入
+    if mode in ARAM_MODES:
+        return True
+    print(f"這場不是大亂鬥 ({mode})，不處理")
+    return False
+
+
+def send_team(lcu, done, ui):
+    """隊友一個一個算，算好一個就顯示 (或發) 一個。done 記錄這場已經處理過的人，重試時不會重複。
+    全部完成回傳 True。"""
     t0 = time.time()
+    mode = SETTINGS["show"]
     sess = lcu.get("/lol-champ-select/v1/session")
     todo = [m for m in sess.get("myTeam", []) if m.get("puuid") and m["puuid"] not in done]
     # 先開始算，等聊天室的時間順便用掉
-    futs = {PLAYER_POOL.submit(line_for, lcu, m): m["puuid"] for m in todo}
+    futs = {PLAYER_POOL.submit(info_for, lcu, m): m["puuid"] for m in todo}
     conv = None
-    for _ in range(15):
-        conv = champ_select_conv(lcu)
-        if conv:
-            break
-        time.sleep(1)
-    if not conv:
-        print("找不到選角聊天室，等等重試")
-        return False
+    if mode != "self":
+        for _ in range(15):
+            conv = champ_select_conv(lcu)
+            if conv:
+                break
+            time.sleep(1)
+        if not conv:
+            print("找不到選角聊天室，等等重試")
+            return False
     ok = True
     for f in as_completed(futs):
         pu = futs[f]
         try:
-            ln = f.result()
+            nm, st = f.result()
         except Exception as e:
             print("算不出來，等等重試:", e)
             ok = False
             continue
         if lcu.get("/lol-gameflow/v1/gameflow-phase") != "ChampSelect":
-            print("已離開選角，停止發送")
+            print("已離開選角，停止")
             return True
-        lcu.req("POST", f"/lol-chat/v1/conversations/{conv}/messages", {"body": ln, "type": "chat"})
+        if mode == "self":
+            ui.board_add(nm, st)
+            msg = format_line(nm, st)
+        else:
+            msg = format_line(nm, st, level=(mode == "chat_full"))
+            lcu.req("POST", f"/lol-chat/v1/conversations/{conv}/messages", {"body": msg, "type": "chat"})
+            time.sleep(SEND_DELAY)
         done.add(pu)
-        print(f"{ln}  (進選角後 {time.time() - t0:.1f}s)")
-        time.sleep(SEND_DELAY)
+        print(f"{msg}  (進選角後 {time.time() - t0:.1f}s)")
     if ok:
-        print(f"這場全部發完，共 {time.time() - t0:.1f}s")
+        print(f"這場全部完成，共 {time.time() - t0:.1f}s")
     return ok
 
 
 def main():
     test = "--test" in sys.argv
-    print("牛馬勝率小幫手啟動，等待英雄聯盟用戶端...")
+    if not test and not claim_instance():
+        second_instance()
+        return
+    print(f"牛馬小幫手 v{VERSION} 啟動，等待英雄聯盟用戶端...")
+    ui = None
     if not test:
-        try:
-            ask_autostart()
-        except Exception as e:
-            print("設定開機自動啟動失敗:", e)
+        dpi_aware()
+        if FROZEN:
+            try:
+                fix_autostart_path()
+            except Exception as e:
+                print("更新開機自動啟動路徑失敗:", e)
+        ui = UI()
+        s = read_settings()
+        if s is None:   # 第一次打開：先選設定
+            res = ui.call(lambda: settings_dialog(ui.root, first_run=True, running=False), wait=True)
+            s = apply_settings(res) if res else write_settings()
+        SETTINGS.update(s)
+        print("設定:", describe_settings())
+        if SETTINGS["show"] == "self" and not ui.ok:
+            print("注意：視窗開不起來，「只給自己看」的小視窗不會出現")
         # 不擋住主程式：視窗 8 秒後自己關
-        threading.Thread(target=popup, daemon=True, args=(
-            "牛馬小幫手已啟動，在背景執行。\n\n"
-            "・配對成功會自動按接受\n"
-            "・進選角會把隊友評價發到聊天室\n\n"
-            "要關閉：再點一次程式，選「是」。", 8)).start()
-    lcu, sent_for, cur_key, done = None, None, None, set()
+        threading.Thread(target=popup, daemon=True, args=(startup_text(), 8)).start()
+    lcu, sent_for, cur_key, done, is_aram, board = None, None, None, set(), None, False
     while True:
         try:
             if lcu is None:
@@ -716,7 +1113,10 @@ def main():
                     save_learned()
                     return
             phase = lcu.get("/lol-gameflow/v1/gameflow-phase")
-            if phase == "ReadyCheck":
+            if board and phase != "ChampSelect":   # 遊戲開始或有人秒退：小視窗收起來
+                ui.board_close()
+                board = False
+            if phase == "ReadyCheck" and SETTINGS["auto_accept"]:
                 lcu.req("POST", "/lol-matchmaking/v1/ready-check/accept")
                 print("已自動接受對戰")
                 nap(1)
@@ -725,18 +1125,21 @@ def main():
                 sess = lcu.get("/lol-champ-select/v1/session")
                 key = sess.get("gameId") or sess.get("chatDetails", {}).get("multiUserChatId")
                 if key != sent_for:
-                    if key != cur_key:  # 新的一場：清空「已發送」名單
+                    if key != cur_key:  # 新的一場：清空「已處理」名單
                         print("進入選角", key)
-                        cur_key, done = key, set()
+                        cur_key, done, is_aram = key, set(), None
                         sync_patch(lcu)
-                        try:   # 自己正在排的如果是沒看過的大亂鬥模式，也自動加入
-                            q = (lcu.get("/lol-gameflow/v1/session") or {}).get("gameData", {}).get("queue", {})
-                            adopt_mode(q.get("gameMode"), q.get("mapId"))
-                        except Exception:
-                            pass
-                    if send_team(lcu, done):
-                        sent_for = key  # 全部發完才記住，中途失敗下一輪只補沒發的人
-                        save_learned()
+                    if is_aram is None:
+                        is_aram = queue_is_aram(lcu)
+                        if is_aram is False:
+                            sent_for = key
+                    if is_aram:
+                        if SETTINGS["show"] == "self" and not board:
+                            ui.board_open(sum(1 for m in sess.get("myTeam", []) if m.get("puuid")))
+                            board = True
+                        if send_team(lcu, done, ui):
+                            sent_for = key  # 全部完成才記住，中途失敗下一輪只補沒處理的人
+                            save_learned()
             nap(2)
         except Exception as e:
             print("連線中斷，重新尋找用戶端:", e)

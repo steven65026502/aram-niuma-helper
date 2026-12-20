@@ -8,3 +8,5 @@ __pycache__/
 # 自己學習的資料（有其他玩家的 id）
 niuma_learned.json
 niuma_learned.json.tmp
+niuma_settings.json
+niuma_settings.json.tmp
