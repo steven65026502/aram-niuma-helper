@@ -5,3 +5,6 @@ startup-backup/
 # 舊版英雄基準，已不用
 champ_profile.json
 __pycache__/
+# 自己學習的資料（有其他玩家的 id）
+niuma_learned.json
+niuma_learned.json.tmp

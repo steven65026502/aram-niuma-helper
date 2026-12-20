@@ -88,6 +88,7 @@ def nap(sec):
     """等 sec 秒；期間有人要求關閉 (再點一次程式選「是」) 就結束"""
     if kernel32.WaitForSingleObject(_quit, int(sec * 1000)) == 0:
         print("收到關閉要求，結束")
+        save_learned()
         popup("牛馬小幫手已關閉。", 3)
         os._exit(0)
 
@@ -143,7 +144,7 @@ LEVELS = [(138, "通天代"),   # 前 3%
           (122, "上等馬"),   # 前 10~30%
           (110, "中等馬"),   # 中間 30~75%
           (105, "下等馬"),   # 後 10~25%
-          (-1e9, "牛馬")]    # 最後 10%    # 最後 10%
+          (-1e9, "牛馬")]    # 最後 10%
 
 
 # 每隻英雄在大亂鬥裡四項的「平常水準」(build 一次存檔，選角時不用多抓資料)
@@ -173,23 +174,151 @@ def phi(z):
     return 0.5 * (1 + math.erf(z / math.sqrt(2)))
 
 
+def game_rows(game):
+    """整場每個人的 (英雄, 四項是同場 10 人平均幾倍的對數, 四項占全隊比例)，key = id(參賽者)
+    倍數：打得快的場次大家都高，跟同場比就不會一起灌分；全隊治療每分鐘少於 HEAL_FLOOR 就當這麼多"""
+    mins = max(game.get("gameDuration", 0) / 60, 1)
+    allp = game.get("participants", [])
+    raw = [[v / mins for v in roles(p["stats"])] for p in allp]
+    n = max(len(allp), 1)
+    gavg = [sum(r[i] for r in raw) / n for i in range(4)]
+    gavg[2] = max(gavg[2], HEAL_FLOOR / 5)
+    gavg = [g if g > 0 else 1 for g in gavg]
+    team_tot = {}
+    for p, r in zip(allp, raw):
+        t = team_tot.setdefault(p.get("teamId"), [0.0] * 4)
+        for i in range(4):
+            t[i] += r[i]
+    for t in team_tot.values():
+        for i in range(4):
+            t[i] = t[i] if t[i] > 0 else 1
+        t[2] = max(t[2], HEAL_FLOOR)
+    return {id(p): (str(p.get("championId")),
+                    [math.log((r[i] + 1) / gavg[i]) for i in range(4)],
+                    [r[i] / team_tot[p.get("teamId")][i] for i in range(4)])
+            for p, r in zip(allp, raw)}
+
+
+# ===== 自己學習：遊戲改版 (新英雄、加強削弱、新的大亂鬥模式) 後自動跟上，不用等人更新 =====
+# 選角時本來就會抓隊友的比賽，每場 10 個人的數字順便拿來更新「每隻英雄的平常水準」
+LEARN_FILE = os.path.join(APP_DIR, "niuma_learned.json")   # 只存在自己電腦 (有其他玩家的 id，不要上傳)
+LEARN_K = 30          # 內建基準的份量 = 30 場；自己看到的比賽越多，越以自己看到的為準
+LEARN_DECAY = 0.995   # 同一隻英雄每多看一場，舊資料打 0.995 折 (大約以最近 200 場為主)：加強削弱後會慢慢跟上
+ARAM_MAPS = {12, 14}  # 嚎哭深淵、屠夫之橋：這兩張地圖上出現沒看過的模式，就當成新的大亂鬥模式
+NOT_ARAM = {"KINGPORO"}   # 魄羅王這類活動模式數字沒辦法比，不算
+LEVEL_MIN_PLAYERS = 200   # 看過這麼多位玩家 (90 天內) 之後，等級門檻改用自己看到的分布 (同樣的金字塔比例)
+LEVEL_PCT = [97, 90, 70, 25, 10]
+_learn_lock = threading.Lock()
+try:
+    LEARNED = json.load(open(LEARN_FILE, encoding="utf-8"))
+except Exception:
+    LEARNED = {}
+for _k, _v in (("seen", []), ("champs", {}), ("modes", []), ("players", {})):
+    LEARNED.setdefault(_k, _v)
+_seen = set(LEARNED["seen"])
+ARAM_MODES |= set(LEARNED["modes"])
+_last_levels = None
+
+
+def baseline(champ):
+    """這隻英雄現在的平常水準 = 內建基準 (當 LEARN_K 場) 跟自己看到的比賽合併；內建沒有的新英雄從全體平均開始"""
+    e = PROFILE.get(champ, PROFILE["_global"])
+    L = LEARNED["champs"].get(champ)
+    if not L or L["n"] <= 0:
+        return e
+    n, k = L["n"], LEARN_K
+    mu, sd, w = [], [], []
+    for i in range(4):
+        m = L["s"][i] / n
+        v = max(L["ss"][i] / n - m * m, 0.0)
+        mi = (n * m + k * e["mu"][i]) / (n + k)
+        var = (n * (v + (m - mi) ** 2) + k * (e["sd"][i] ** 2 + (e["mu"][i] - mi) ** 2)) / (n + k)
+        mu.append(mi)
+        sd.append(max(math.sqrt(var), 0.15))
+        w.append((L["sh"][i] + k * e["w"][i]) / (n + k))
+    return {"mu": mu, "sd": sd, "w": w}
+
+
+def learn_game(game):
+    """把一場沒看過的大亂鬥加進每隻英雄的平常水準"""
+    gid = str(game.get("gameId"))
+    with _learn_lock:
+        if gid in _seen or len(game.get("participants", [])) != 10:
+            return
+        _seen.add(gid)
+        LEARNED["seen"].append(gid)
+        for champ, lr, sh in game_rows(game).values():
+            L = LEARNED["champs"].get(champ)
+            if L is None:
+                L = LEARNED["champs"][champ] = {"n": 0.0, "s": [0.0] * 4, "ss": [0.0] * 4, "sh": [0.0] * 4}
+                if champ not in PROFILE:
+                    print(f"發現內建基準沒有的英雄 {champ}，先用全體平均，開始自己累積")
+            L["n"] = L["n"] * LEARN_DECAY + 1
+            for i in range(4):
+                L["s"][i] = L["s"][i] * LEARN_DECAY + lr[i]
+                L["ss"][i] = L["ss"][i] * LEARN_DECAY + lr[i] ** 2
+                L["sh"][i] = L["sh"][i] * LEARN_DECAY + sh[i]
+
+
+def adopt_mode(mode, map_id):
+    """大亂鬥地圖上出現沒看過的模式 -> 自動當成大亂鬥一起算"""
+    if not mode or mode in ARAM_MODES or mode in NOT_ARAM or map_id not in ARAM_MAPS:
+        return
+    with _learn_lock:
+        ARAM_MODES.add(mode)
+        LEARNED["modes"].append(mode)
+    print(f"發現新的大亂鬥模式 {mode} (地圖 {map_id})，已自動加入計算")
+
+
+def record_player(puuid, score):
+    with _learn_lock:
+        LEARNED["players"][puuid] = [round(score, 1), int(time.time())]
+
+
+def current_levels():
+    """看過夠多玩家後，門檻照自己看到的總分分布切 (前 3% 通天代…最後 10% 牛馬)；不夠就用內建門檻"""
+    global _last_levels
+    cut = time.time() - 90 * 86400
+    with _learn_lock:
+        t = sorted(v[0] for v in LEARNED["players"].values() if v[1] >= cut)
+    if len(t) < LEVEL_MIN_PLAYERS:
+        levels = LEVELS
+    else:
+        ths = [round(t[min(int(q / 100 * len(t)), len(t) - 1)]) for q in LEVEL_PCT]
+        levels = [(th, name) for th, (_, name) in zip(ths, LEVELS)] + [LEVELS[-1]]
+    if levels != _last_levels:
+        if _last_levels is not None:
+            print("等級門檻依最近看過的", len(t), "位玩家自動調整:", [th for th, _ in levels[:-1]])
+        _last_levels = levels
+    return levels
+
+
+def save_learned():
+    """存檔 (先寫暫存檔再換掉，寫到一半當掉也不會壞)；只留最近 3 萬場的 id、90 天內的玩家"""
+    with _learn_lock:
+        LEARNED["seen"] = LEARNED["seen"][-30000:]
+        cut = time.time() - 90 * 86400
+        LEARNED["players"] = {k: v for k, v in LEARNED["players"].items() if v[1] >= cut}
+        tmp = LEARN_FILE + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(LEARNED, f)
+            os.replace(tmp, LEARN_FILE)
+        except Exception as e:
+            print("存學習資料失敗:", e)
+
+
 def team_perf(game, parts):
     """發揮 0~100，50 = 打出這隻英雄平常的水準 (做法參考大亂鬥專用評分 ARAM PIG)：
     1. 每項 = 自己每分鐘 ÷ 同場 10 人平均每分鐘 (打得快的場次大家都高，不會一起灌分)
     2. 跟同一隻英雄平常的倍數比 -> 換成百分位 (越極端加得越少，單一項灌不爆)
     3. 四項加權平均，權重 = 這隻英雄平常在隊上負責多少 (索拉卡主要看治療、安妮看輸出和控制)"""
-    mins = max(game.get("gameDuration", 0) / 60, 1)
-    allp = game.get("participants", [])
-    raw = {id(p): [v / mins for v in roles(p["stats"])] for p in allp}
-    n = max(len(allp), 1)
-    gavg = [sum(r[i] for r in raw.values()) / n for i in range(4)]
-    gavg[2] = max(gavg[2], HEAL_FLOOR / 5)
-    gavg = [g if g > 0 else 1 for g in gavg]
+    rows = game_rows(game)
     out = []
     for p in parts:
-        r = raw[id(p)]
-        e = PROFILE.get(str(p.get("championId")), PROFILE["_global"])
-        ps = [phi((math.log((r[i] + 1) / gavg[i]) - e["mu"][i]) / e["sd"][i]) for i in range(4)]
+        champ, lr, _ = rows[id(p)]
+        e = baseline(champ)
+        ps = [phi((lr[i] - e["mu"][i]) / e["sd"][i]) for i in range(4)]
         out.append(100 * sum(w * q for w, q in zip(e["w"], ps)) / sum(e["w"]))
     return out
 
@@ -239,7 +368,7 @@ def game_score(game, puuid):
     # 補師不扣金錢分 (原版是「輔助不扣」；大亂鬥沒有位置，用英雄判斷：
     # 平常治療隊友占全隊 >= 30% 且平常輸出 < 18.5% = 索拉卡、娜米、索娜、巴德、姍娜這類；
     #  妮菈(18.9%)、凱爾、鏡爪、菲歐拉這種會補人的 carry 不算)
-    w = PROFILE.get(str(me.get("championId")), PROFILE["_global"])["w"]
+    w = baseline(str(me.get("championId")))["w"]
     healer = w[2] >= 0.30 and w[0] < 0.185
     score += {1: 10, 2: 5}.get(r, 0) if healer else {1: 10, 2: 5, 4: -5, 5: -10}.get(r, 0)
     # (ARAM 沒有視野和補刀意義，這兩項不算)
@@ -278,6 +407,8 @@ def stats_for(lcu, puuid):
     if len(games) < GAMES:
         # 用戶端會快取「第一次被要求的範圍」：別的程式先要過較少場，之後要 20 場也只會拿到那些
         print(f"注意：戰績列表只拿到 {len(games)} 場 (要 {GAMES} 場)，可能是用戶端快取")
+    for g in games:   # 大亂鬥地圖上沒看過的模式 -> 自動加入
+        adopt_mode(g.get("gameMode"), g.get("mapId"))
     aram = [g for g in games if g.get("gameMode") in ARAM_MODES][:GAMES]
 
     def fetch(gid):  # 要整場 10 個人的資料才能排名；抓過的比賽存起來，隊友之間共用
@@ -290,8 +421,10 @@ def stats_for(lcu, puuid):
         return GAME_CACHE[gid]
 
     # 20 場同時抓 (DETAIL_POOL 限制全部加起來最多 6 個請求同時進行)
-    details = DETAIL_POOL.map(fetch, [g["gameId"] for g in aram])
-    results = [gs for gs in (game_score(d, puuid) for d in details if d) if gs]
+    details = [d for d in DETAIL_POOL.map(fetch, [g["gameId"] for g in aram]) if d]
+    for d in details:   # 每場 10 個人的數字順便拿來更新英雄的平常水準
+        learn_game(d)
+    results = [gs for gs in (game_score(d, puuid) for d in details) if gs]
     n = len(results)
     if n == 0:
         return None
@@ -304,7 +437,8 @@ def stats_for(lcu, puuid):
         score = avg(recent) * 0.8 + avg(old) * 0.2
     else:
         score = avg(recent or old)
-    label = next(name for th, name in LEVELS if score >= th)
+    record_player(puuid, score)
+    label = next(name for th, name in current_levels() if score >= th)
     k = sum(r["k"] for r in results); d = sum(r["d"] for r in results); a = sum(r["a"] for r in results)
     return dict(n=n, wr=sum(r["win"] for r in results) / n * 100, kda=(k + a) / max(d, 1),
                 k=k / n, d=d / n, a=a / n, score=score, label=label,
@@ -408,6 +542,7 @@ def main():
                 if test:
                     me = lcu.get("/lol-summoner/v1/current-summoner")
                     print(me.get("gameName"), stats_for(lcu, me["puuid"]))
+                    save_learned()
                     return
             phase = lcu.get("/lol-gameflow/v1/gameflow-phase")
             if phase == "ReadyCheck":
@@ -422,8 +557,14 @@ def main():
                     if key != cur_key:  # 新的一場：清空「已發送」名單
                         print("進入選角", key)
                         cur_key, done = key, set()
+                        try:   # 自己正在排的如果是沒看過的大亂鬥模式，也自動加入
+                            q = (lcu.get("/lol-gameflow/v1/session") or {}).get("gameData", {}).get("queue", {})
+                            adopt_mode(q.get("gameMode"), q.get("mapId"))
+                        except Exception:
+                            pass
                     if send_team(lcu, done):
                         sent_for = key  # 全部發完才記住，中途失敗下一輪只補沒發的人
+                        save_learned()
             nap(2)
         except Exception as e:
             print("連線中斷，重新尋找用戶端:", e)
