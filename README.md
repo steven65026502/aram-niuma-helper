@@ -50,7 +50,19 @@
 | 紀錄檔 `niuma.log` | 每場不到 1 KB |
 | 學習資料 `niuma_learned.json` | 一般約 0.6 MB，每天打很多場最多約 1.2 MB |
 
-防毒軟體偶爾會把這類打包的程式誤判成病毒。程式碼全部公開在這裡，可以自己檢查，也可以改用下面的 Python 方式執行。
+防毒軟體偶爾會把這類打包的程式誤判成病毒。程式碼全部公開在這裡，可以照[怎麼確認 exe 是安全的](#怎麼確認-exe-是安全的)檢查，也可以改用下面的 Python 方式執行。
+
+## 怎麼確認 exe 是安全的
+
+- **exe 是 GitHub 自動打包的**：發新版時，GitHub 會用這裡公開的原始碼打包 exe（[打包紀錄](https://github.com/steven65026502/aram-niuma-helper/actions/workflows/build.yml)），並附上建置證明，證明這個 exe 是從哪一版原始碼打包出來的，中間沒有被改過。所有證明都列在[這裡](https://github.com/steven65026502/aram-niuma-helper/attestations)。
+- **自己驗證**：電腦有裝 [GitHub CLI](https://cli.github.com/) 的話，在 exe 所在的資料夾執行下面這行，看到 `Verification succeeded!` 就代表沒問題：
+
+  ```
+  gh attestation verify NiumaHelper.exe -R steven65026502/aram-niuma-helper
+  ```
+
+- **比對 SHA256**：每一版的發布說明都有寫 exe 的 SHA256。在 PowerShell 執行 `Get-FileHash NiumaHelper.exe`，算出來一樣，就代表檔案跟發布的一模一樣。
+- **多家防毒一起掃**：發布說明裡有 [VirusTotal](https://www.virustotal.com/) 的掃描結果連結，也可以自己把 exe 丟上去，用幾十家防毒軟體一起掃。
 
 ## 用 Python 執行（開發者）
 
@@ -66,10 +78,10 @@ python niuma.py --test    # 只算自己最近的戰績，不開視窗也不發�
 - 設定存在同資料夾的 `niuma_settings.json`。
 - 同時只能開一個：已經在跑的時候再開一次，會打開設定視窗。
 - `champ_profile_v2.json` 是每隻英雄的基準資料，要和 `niuma.py` 放在同一個資料夾。
-- 自己打包 exe：
+- 自己打包 exe（Releases 上的 exe 是 [GitHub Actions](.github/workflows/build.yml) 用同樣的指令打包的）：
 
 ```
-pip install pyinstaller
+pip install pyinstaller==6.22.3
 pyinstaller --onefile --noconsole --name NiumaHelper --add-data "champ_profile_v2.json;." niuma.py
 ```
 
@@ -177,7 +189,7 @@ pyinstaller --onefile --noconsole --name NiumaHelper --add-data "champ_profile_v
 小幫手在背景執行，沒有主視窗。打開時會跳出「牛馬小幫手已啟動」，8 秒後自己關掉。不確定有沒有在跑，就再雙擊一次 exe：設定視窗最上面寫「小幫手執行中」就是有在跑。
 
 **出現「Windows 已保護您的電腦」，或防毒說是病毒？**
-這個 exe 沒有數位簽章，下載的人也還不多，所以 Windows 會先警告。點「其他資訊」再點「仍要執行」就可以開。防毒軟體誤判的話，可以把 exe 加進例外。程式碼全部公開在這裡，不放心可以自己檢查，或用 Python 直接執行 `niuma.py`。
+這個 exe 沒有數位簽章，下載的人也還不多，所以 Windows 會先警告。點「其他資訊」再點「仍要執行」就可以開。防毒軟體誤判的話，可以把 exe 加進例外。不放心的話，可以照[怎麼確認 exe 是安全的](#怎麼確認-exe-是安全的)檢查，或用 Python 直接執行 `niuma.py`。
 
 **進選角沒有跳出評價？**
 - 只有大亂鬥的選角才會動作。
