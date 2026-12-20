@@ -200,64 +200,234 @@ def game_rows(game):
 
 
 # ===== 自己學習：遊戲改版 (新英雄、加強削弱、新的大亂鬥模式) 後自動跟上，不用等人更新 =====
-# 選角時本來就會抓隊友的比賽，每場 10 個人的數字順便拿來更新「每隻英雄的平常水準」
+# 選角時本來就會抓隊友的比賽，每場 10 個人的數字順便拿來更新「每隻英雄的平常水準」。
+# 每場比賽都有版本號 (例如 16.24)，所以分成「這個版本」跟「之前版本」兩份：
+#   - 用戶端換新版本 -> 這個版本的資料變成「之前版本」，重新開始累積
+#   - 每看一筆新版本的資料，就重算「這隻英雄改版有變」的機率：
+#       有變 (加強/削弱) -> 舊資料只當 PRIOR_CHANGED 筆，很快改用新版本的數字
+#       沒變             -> 舊資料最多當 PRIOR_CAP 筆，數字比較穩
+#       不確定           -> 照機率介於兩者之間
+#   - 隊友戰績裡混到的舊版本比賽只當參考 (放進「之前版本」)，太舊的 (超過 KEEP_PATCHES 版) 不學
 LEARN_FILE = os.path.join(APP_DIR, "niuma_learned.json")   # 只存在自己電腦 (有其他玩家的 id，不要上傳)
-LEARN_K = 30          # 內建基準的份量 = 30 場；自己看到的比賽越多，越以自己看到的為準
-LEARN_DECAY = 0.995   # 同一隻英雄每多看一場，舊資料打 0.995 折 (大約以最近 200 場為主)：加強削弱後會慢慢跟上
+PROFILE_PATCH = "16.24"   # 內建基準 champ_profile_v2.json 是這個版本的比賽算的
+PROFILE_N = 30            # 內建基準當幾筆；每舊一個版本減半
+PRIOR_CAP = 200           # 沒變的英雄：舊資料最多當幾筆
+PRIOR_CHANGED = 5         # 有變的英雄：舊資料只當幾筆
+OLD_STORE_CAP = 400       # 「之前版本」最多存幾筆的份量 (越舊的版本每次改版再打對折)
+# 「這隻英雄改版有沒有變」不是二選一，而是算機率 (貝氏)：
+#   沒變 -> 新版本的平均應該跟舊的差不多 (只差運氣)；有變 -> 平常會差到 CHANGE_TAU (約 15%)
+#   先假設一個版本大約 CHANGE_PRIOR 的英雄會被動到；再照「有變的機率」決定舊資料要算幾筆
+CHANGE_TAU = 0.15
+CHANGE_PRIOR = 0.3       # 模擬改版測過：這組比 v1.1 快 2~3 倍跟上，沒改的英雄一樣穩
+SD_INFLATE = 1.0          # 單場數字的離散程度放大幾倍 (偶爾有極端場次，放大一點比較不會誤判)
+LOG_SURE = 0.99           # 有變的機率超過這個才寫進紀錄檔 (只影響紀錄，不影響計算)
+WINSOR_SD = 4.0           # 單場數字離這隻英雄平常超過 4 個標準差就截斷 (掛網 0 輸出這種，一場就能把平均拉歪)
+KEEP_PATCHES = 2          # 只學最近幾個版本內的比賽
+PATCHES_PER_YEAR = 24     # 一年大約 24 個版本 (16.24 的下一版是 17.1)
 ARAM_MAPS = {12, 14}  # 嚎哭深淵、屠夫之橋：這兩張地圖上出現沒看過的模式，就當成新的大亂鬥模式
 NOT_ARAM = {"KINGPORO"}   # 魄羅王這類活動模式數字沒辦法比，不算
 LEVEL_MIN_PLAYERS = 200   # 看過這麼多位玩家 (90 天內) 之後，等級門檻改用自己看到的分布 (同樣的金字塔比例)
 LEVEL_PCT = [97, 90, 70, 25, 10]
-_learn_lock = threading.Lock()
-try:
-    LEARNED = json.load(open(LEARN_FILE, encoding="utf-8"))
-except Exception:
-    LEARNED = {}
-for _k, _v in (("seen", []), ("champs", {}), ("modes", []), ("players", {})):
-    LEARNED.setdefault(_k, _v)
-_seen = set(LEARNED["seen"])
+PLAYERS_KEEP = 5000       # 切門檻用的玩家分數只留最近這麼多位 (夠準了，檔案也不會一直變大)
+DIM_NAMES = ["輸出", "減免", "治療", "控制"]
+CHAMP_NAMES = {}          # 英雄 id -> 名字 (連上用戶端後讀，寫紀錄用)
+_learn_lock = threading.RLock()
+
+
+def _patch(v):
+    """'16.24.846.9498' / '16.24.8469498+branch...' -> '16.24'；讀不懂回傳 None"""
+    m = re.match(r"\s*(\d+)\.(\d+)", str(v or ""))
+    return f"{int(m.group(1))}.{int(m.group(2))}" if m else None
+
+
+def _pdist(newer, older):
+    """兩個版本差幾版 (newer 比 older 新幾版；older 比較新時是負的)"""
+    a, b = [int(x) for x in newer.split(".")], [int(x) for x in older.split(".")]
+    return (a[0] - b[0]) * PATCHES_PER_YEAR + (a[1] - b[1])
+
+
+def _empty():
+    return {"n": 0.0, "s": [0.0] * 4, "ss": [0.0] * 4, "sh": [0.0] * 4}
+
+
+def _scale(b, f):
+    return {"n": b["n"] * f, "s": [x * f for x in b["s"]], "ss": [x * f for x in b["ss"]], "sh": [x * f for x in b["sh"]]}
+
+
+def _merge(a, b):
+    return {"n": a["n"] + b["n"], "s": [x + y for x, y in zip(a["s"], b["s"])],
+            "ss": [x + y for x, y in zip(a["ss"], b["ss"])], "sh": [x + y for x, y in zip(a["sh"], b["sh"])]}
+
+
+def _pseudo(e, n):
+    """內建基準 (平均/標準差/占比) 換成「n 筆資料的總和」，才能跟學到的資料合併"""
+    return {"n": n, "s": [n * m for m in e["mu"]], "ss": [n * (s * s + m * m) for m, s in zip(e["mu"], e["sd"])],
+            "sh": [n * w for w in e["w"]]}
+
+
+def _summary(b):
+    """總和 -> 平均、標準差、占比"""
+    n = max(b["n"], 1e-9)
+    mu = [x / n for x in b["s"]]
+    sd = [max(math.sqrt(max(ss / n - m * m, 0.0)), 0.15) for ss, m in zip(b["ss"], mu)]
+    return {"mu": mu, "sd": sd, "w": [x / n for x in b["sh"]]}
+
+
+def _load_learned():
+    try:
+        L = json.load(open(LEARN_FILE, encoding="utf-8"))
+    except Exception:
+        L = {}
+    L.setdefault("patch", PROFILE_PATCH)
+    for k, v in (("seen", {}), ("champs", {}), ("modes", []), ("players", {})):
+        L.setdefault(k, v)
+    if isinstance(L["seen"], list):   # v1.1 的格式：不分版本
+        L["seen"] = {L["patch"]: [int(x) for x in L["seen"] if str(x).isdigit()]}
+    for c, e in list(L["champs"].items()):
+        if "cur" not in e:            # v1.1 的格式：當成之前版本的資料
+            L["champs"][c] = {"old": e, "cur": _empty(), "changed": False}
+    return L
+
+
+LEARNED = _load_learned()
+_seen = {g for ids in LEARNED["seen"].values() for g in ids}
 ARAM_MODES |= set(LEARNED["modes"])
 _last_levels = None
 
 
-def baseline(champ):
-    """這隻英雄現在的平常水準 = 內建基準 (當 LEARN_K 場) 跟自己看到的比賽合併；內建沒有的新英雄從全體平均開始"""
-    e = PROFILE.get(champ, PROFILE["_global"])
-    L = LEARNED["champs"].get(champ)
-    if not L or L["n"] <= 0:
-        return e
-    n, k = L["n"], LEARN_K
-    mu, sd, w = [], [], []
+def _prior(champ, e):
+    """舊資料 = 內建基準 (越舊份量越小) + 之前版本學到的"""
+    prof = PROFILE.get(champ)
+    if prof is None:   # 內建沒有的新英雄：全體平均只當 5 筆，很快以自己看到的為準
+        prior = _pseudo(PROFILE["_global"], 5)
+    else:
+        age = _pdist(LEARNED["patch"], PROFILE_PATCH)
+        prior = _pseudo(prof, PROFILE_N * 0.5 ** max(age - 1, 0))
+    return _merge(prior, e["old"]) if e else prior
+
+
+def _p_changed(prior, cur):
+    """這隻英雄在這個版本「有變」的機率，和差最多的項目 (項目, 差多少)"""
+    if cur["n"] <= 0:
+        return 0.0, None
+    p, c = _summary(prior), _summary(cur)
+    n_p = min(prior["n"], PRIOR_CAP)
+    lbf, top = 0.0, None
     for i in range(4):
-        m = L["s"][i] / n
-        v = max(L["ss"][i] / n - m * m, 0.0)
-        mi = (n * m + k * e["mu"][i]) / (n + k)
-        var = (n * (v + (m - mi) ** 2) + k * (e["sd"][i] ** 2 + (e["mu"][i] - mi) ** 2)) / (n + k)
-        mu.append(mi)
-        sd.append(max(math.sqrt(var), 0.15))
-        w.append((L["sh"][i] + k * e["w"][i]) / (n + k))
-    return {"mu": mu, "sd": sd, "w": w}
+        if p["w"][i] < 0.05:   # 這隻英雄平常不負責的項目 (例如非補師的治療) 不看
+            continue
+        diff = c["mu"][i] - p["mu"][i]
+        v0 = (p["sd"][i] * SD_INFLATE) ** 2 * (1 / cur["n"] + 1 / n_p)   # 沒變：只差運氣
+        v1 = v0 + CHANGE_TAU ** 2                                         # 有變
+        lbf += 0.5 * math.log(v0 / v1) + 0.5 * diff * diff * (1 / v0 - 1 / v1)
+        if top is None or abs(diff) / math.sqrt(v0) > top[2]:
+            top = (i, diff, abs(diff) / math.sqrt(v0))
+    lbf = max(min(lbf, 50.0), -50.0)
+    return 1 / (1 + (1 - CHANGE_PRIOR) / CHANGE_PRIOR * math.exp(-lbf)), top
+
+
+def baseline(champ):
+    """這隻英雄在這個版本的平常水準 (mu/sd/w)：舊資料要算幾筆，看「有變的機率」"""
+    with _learn_lock:
+        e = LEARNED["champs"].get(champ)
+        prior = _prior(champ, e)
+        if not e or e["cur"]["n"] <= 0:
+            return _summary(prior)
+        p1, _ = _p_changed(prior, e["cur"])
+        pn = max(prior["n"], 1e-9)
+        same = _summary(_merge(_scale(prior, min(pn, PRIOR_CAP) / pn), e["cur"]))
+        if p1 < 1e-3:
+            return same
+        moved = _summary(_merge(_scale(prior, min(pn, PRIOR_CHANGED) / pn), e["cur"]))
+        return {k: [(1 - p1) * a + p1 * b for a, b in zip(same[k], moved[k])] for k in ("mu", "sd", "w")}
+
+
+def _check_change(champ, e):
+    """有變的機率很高時寫一次紀錄 (每個版本每隻英雄最多一次)"""
+    if e.get("changed"):
+        return
+    p1, top = _p_changed(_prior(champ, e), e["cur"])
+    if p1 < LOG_SURE or top is None:
+        return
+    e["changed"] = True
+    i, diff, _ = top
+    nm = CHAMP_NAMES.get(champ, "英雄" + champ)
+    if LEARNED["patch"] == PROFILE_PATCH:   # 還沒改版過：是你遇到的玩家跟內建基準不一樣
+        print(f"{nm} 在你遇到的比賽裡跟內建基準不一樣 ({DIM_NAMES[i]} {math.exp(diff) - 1:+.0%})，改用自己看到的比賽為主")
+    else:
+        print(f"改版後 {nm} 的數字變了 ({DIM_NAMES[i]} {math.exp(diff) - 1:+.0%})，改用 {LEARNED['patch']} 的比賽為主")
+
+
+def _rollover(new_patch):
+    """用戶端 (或比賽) 出現新版本：這個版本的資料變成「之前版本」，重新開始累積。呼叫時要拿著鎖"""
+    old_patch = LEARNED["patch"]
+    d = _pdist(new_patch, old_patch)
+    if d <= 0:
+        return
+    for e in LEARNED["champs"].values():
+        old = _merge(_scale(e["old"], 0.5 ** d), _scale(e["cur"], 0.5 ** (d - 1)))
+        if old["n"] > OLD_STORE_CAP:
+            old = _scale(old, OLD_STORE_CAP / old["n"])
+        e["old"], e["cur"], e["changed"] = old, _empty(), False
+    LEARNED["patch"] = new_patch
+    LEARNED["seen"] = {p: ids for p, ids in LEARNED["seen"].items() if 0 <= _pdist(new_patch, p) <= KEEP_PATCHES}
+    _seen.clear()
+    _seen.update(g for ids in LEARNED["seen"].values() for g in ids)
+    print(f"偵測到遊戲改版 {old_patch} → {new_patch}：開始用新版本的比賽確認每隻英雄有沒有變")
+
+
+def sync_patch(lcu):
+    """問用戶端現在是哪個版本；比記錄的新就換版。順便讀英雄名字 (寫紀錄用)"""
+    try:
+        v = _patch(lcu.get("/lol-patch/v1/game-version"))
+    except Exception:
+        v = None
+    if v:
+        with _learn_lock:
+            if _pdist(v, LEARNED["patch"]) > 0:
+                _rollover(v)
+    if not CHAMP_NAMES:
+        try:
+            for c in lcu.get("/lol-game-data/assets/v1/champion-summary.json") or []:
+                if c.get("id", -1) > 0:
+                    CHAMP_NAMES[str(c["id"])] = c.get("name") or c.get("alias")
+        except Exception:
+            pass
 
 
 def learn_game(game):
-    """把一場沒看過的大亂鬥加進每隻英雄的平常水準"""
-    gid = str(game.get("gameId"))
+    """把一場沒看過的大亂鬥加進每隻英雄的平常水準 (照比賽的版本放進「這個版本」或「之前版本」)"""
+    gid = game.get("gameId")
+    if gid is None or len(game.get("participants", [])) != 10:
+        return
     with _learn_lock:
-        if gid in _seen or len(game.get("participants", [])) != 10:
+        if gid in _seen:
+            return
+        gp = _patch(game.get("gameVersion")) or LEARNED["patch"]
+        if _pdist(gp, LEARNED["patch"]) > 0:   # 比賽比記錄的版本還新：改版了
+            _rollover(gp)
+        age = _pdist(LEARNED["patch"], gp)
+        if age > KEEP_PATCHES:                 # 太舊的版本，數字已經不準，不學
             return
         _seen.add(gid)
-        LEARNED["seen"].append(gid)
+        LEARNED["seen"].setdefault(gp, []).append(gid)
         for champ, lr, sh in game_rows(game).values():
-            L = LEARNED["champs"].get(champ)
-            if L is None:
-                L = LEARNED["champs"][champ] = {"n": 0.0, "s": [0.0] * 4, "ss": [0.0] * 4, "sh": [0.0] * 4}
+            e = LEARNED["champs"].get(champ)
+            if e is None:
+                e = LEARNED["champs"][champ] = {"old": _empty(), "cur": _empty(), "changed": False}
                 if champ not in PROFILE:
-                    print(f"發現內建基準沒有的英雄 {champ}，先用全體平均，開始自己累積")
-            L["n"] = L["n"] * LEARN_DECAY + 1
+                    print(f"發現內建基準沒有的英雄 {CHAMP_NAMES.get(champ, champ)}，先用全體平均，開始自己累積")
+            b = e["cur"] if age == 0 else e["old"]
+            if WINSOR_SD:
+                ref = _summary(_prior(champ, e))
+                lr = [min(max(x, m - WINSOR_SD * sd), m + WINSOR_SD * sd) for x, m, sd in zip(lr, ref["mu"], ref["sd"])]
+            b["n"] += 1
             for i in range(4):
-                L["s"][i] = L["s"][i] * LEARN_DECAY + lr[i]
-                L["ss"][i] = L["ss"][i] * LEARN_DECAY + lr[i] ** 2
-                L["sh"][i] = L["sh"][i] * LEARN_DECAY + sh[i]
+                b["s"][i] += lr[i]
+                b["ss"][i] += lr[i] ** 2
+                b["sh"][i] += sh[i]
+            if age == 0:
+                _check_change(champ, e)
 
 
 def adopt_mode(mode, map_id):
@@ -294,15 +464,15 @@ def current_levels():
 
 
 def save_learned():
-    """存檔 (先寫暫存檔再換掉，寫到一半當掉也不會壞)；只留最近 3 萬場的 id、90 天內的玩家"""
+    """存檔 (先寫暫存檔再換掉，寫到一半當掉也不會壞)；玩家只留 90 天內、最近 PLAYERS_KEEP 位"""
     with _learn_lock:
-        LEARNED["seen"] = LEARNED["seen"][-30000:]
         cut = time.time() - 90 * 86400
-        LEARNED["players"] = {k: v for k, v in LEARNED["players"].items() if v[1] >= cut}
+        recent = sorted(((k, v) for k, v in LEARNED["players"].items() if v[1] >= cut), key=lambda kv: -kv[1][1])
+        LEARNED["players"] = dict(recent[:PLAYERS_KEEP])
         tmp = LEARN_FILE + ".tmp"
         try:
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(LEARNED, f)
+                json.dump(LEARNED, f, separators=(",", ":"))
             os.replace(tmp, LEARN_FILE)
         except Exception as e:
             print("存學習資料失敗:", e)
@@ -539,6 +709,7 @@ def main():
                     nap(15); continue
                 lcu = LCU(*c)
                 print("已連上用戶端")
+                sync_patch(lcu)
                 if test:
                     me = lcu.get("/lol-summoner/v1/current-summoner")
                     print(me.get("gameName"), stats_for(lcu, me["puuid"]))
@@ -557,6 +728,7 @@ def main():
                     if key != cur_key:  # 新的一場：清空「已發送」名單
                         print("進入選角", key)
                         cur_key, done = key, set()
+                        sync_patch(lcu)
                         try:   # 自己正在排的如果是沒看過的大亂鬥模式，也自動加入
                             q = (lcu.get("/lol-gameflow/v1/session") or {}).get("gameData", {}).get("queue", {})
                             adopt_mode(q.get("gameMode"), q.get("mapId"))
