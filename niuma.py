@@ -22,7 +22,7 @@ def print(*a):
     _print(time.strftime("%m-%d %H:%M:%S"), *a)
 
 # ===== 小視窗：讓沒有視窗的程式也看得出有沒有在跑 =====
-VERSION = "1.6"
+VERSION = "1.6.1"
 TITLE = "牛馬小幫手"
 REPO_URL = "https://github.com/steven65026502/aram-niuma-helper"
 FONT = "Microsoft JhengHei UI"
@@ -501,7 +501,7 @@ MIN_GAME_SEC = 300   # 不到 5 分鐘的是重開場 (有人沒連上)，不算
 RECENT_STEP, RECENT_MAX = 0.1, 0.8   # 近期每場占 10%，最多 80% (只打一兩場時不會讓等級大跳)
 KP_SCALE, GOLD_SCALE = 0.15, 0.2     # 參團率高隊伍平均 15 個百分點、金錢高 20% 就拿滿 10 分 (低於平均照樣扣)
 DEATH_SCALE = 0.5    # 死亡數比這隻英雄平常多 (少) 整場平均的一半，就扣 (加) 滿 10 分
-EDGE = 1.0           # 離等級界線不到 1 分標「邊緣」(總分本身誤差約 4 分，等級只能當參考)
+EDGE = 1.0           # 離等級界線不到 1 分就註明「差一點升／掉到哪一級」(總分本身誤差約 4 分，等級只能當參考)
 CARRY_LOW, CARRY_HIGH = 0.2, 0.4     # 輸出占比 20% 以下金錢墊底不扣分，40% 以上全扣，中間照比例
 # 門檻原本用 244 位大亂鬥玩家 (3,432 場) 校正；2026-12-22 改評分後，用 31 位玩家 (477 場) 比對新舊總分換算，
 # 讓各等級的比例跟原本差不多 (樣本小，誤差約 ±2 分；看過 200 位玩家後會自動改用自己看到的分布)
@@ -888,8 +888,11 @@ def death_score(deaths, game_avg, champ):
 
 
 def near_edge(score, levels):
-    """總分離任何一條等級界線不到 EDGE 分"""
-    return any(abs(score - th) < EDGE for th, _ in levels[:-1])
+    """總分離等級界線不到 EDGE 分時，說明差一點會變哪一級；不在界線旁回傳空字串"""
+    gap, i = min((abs(score - th), i) for i, (th, _) in enumerate(levels[:-1]))
+    if gap >= EDGE:
+        return ""
+    return f"差一點掉到{levels[i + 1][1]}" if score >= levels[i][0] else f"差一點升{levels[i][1]}"
 
 
 def recent_weight(n_recent, n_old):
@@ -1048,7 +1051,7 @@ def format_line(nm, st, level=True, edge=True):
     wan = lambda x: f"{x / 10000:.1f}萬"
     heal = f" 補{wan(st['heal'])}" if st["heal"] >= 3000 else ""
     few = f" (只有{st['n']}場)" if st["n"] < GAMES else ""
-    mark = "(邊緣)" if edge and st["edge"] else ""
+    mark = f"({st['edge']})" if edge and st["edge"] else ""
     body = (f"{nm} {st['score']:.0f}分{mark} KDA{st['kda']:.1f} "
             f"傷{wan(st['dmg'])} 坦{wan(st['tank'])}{heal} 控{st['cc']:.0f}秒{few}")
     return f"【{st['label']}】{body}" if level else body
