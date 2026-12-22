@@ -22,7 +22,7 @@ def print(*a):
     _print(time.strftime("%m-%d %H:%M:%S"), *a)
 
 # ===== 小視窗：讓沒有視窗的程式也看得出有沒有在跑 =====
-VERSION = "1.5"
+VERSION = "1.6"
 TITLE = "牛馬小幫手"
 REPO_URL = "https://github.com/steven65026502/aram-niuma-helper"
 FONT = "Microsoft JhengHei UI"
@@ -500,19 +500,21 @@ RECENT_HOURS = 5     # 最近 5 小時算「近期」
 MIN_GAME_SEC = 300   # 不到 5 分鐘的是重開場 (有人沒連上)，不算分也不學習
 RECENT_STEP, RECENT_MAX = 0.1, 0.8   # 近期每場占 10%，最多 80% (只打一兩場時不會讓等級大跳)
 KP_SCALE, GOLD_SCALE = 0.15, 0.2     # 參團率高隊伍平均 15 個百分點、金錢高 20% 就拿滿 10 分 (低於平均照樣扣)
+DEATH_SCALE = 0.5    # 死亡數比這隻英雄平常多 (少) 整場平均的一半，就扣 (加) 滿 10 分
 EDGE = 1.0           # 離等級界線不到 1 分標「邊緣」(總分本身誤差約 4 分，等級只能當參考)
 CARRY_LOW, CARRY_HIGH = 0.2, 0.4     # 輸出占比 20% 以下金錢墊底不扣分，40% 以上全扣，中間照比例
 # 門檻原本用 244 位大亂鬥玩家 (3,432 場) 校正；2026-12-22 改評分後，用 31 位玩家 (477 場) 比對新舊總分換算，
 # 讓各等級的比例跟原本差不多 (樣本小，誤差約 ±2 分；看過 200 位玩家後會自動改用自己看到的分布)
-LEVELS = [(125, "通天代"),   # 前 3%
-          (122, "小代"),     # 前 3~10%
-          (115, "上等馬"),   # 前 10~30%
+LEVELS = [(127, "通天代"),   # 前 3%
+          (124, "小代"),     # 前 3~10%
+          (114, "上等馬"),   # 前 10~30%
           (109, "中等馬"),   # 中間 30~75%
-          (106, "下等馬"),   # 後 10~25%
+          (104, "下等馬"),   # 後 10~25%
           (-1e9, "牛馬")]    # 最後 10%
 
 
 # 每隻英雄在大亂鬥裡四項的「平常水準」(build 一次存檔，選角時不用多抓資料)
+#   d = 平常死亡數是同場 10 人平均的幾倍 (467 場海克斯大亂鬥算的，不會自動更新；場數少的往 1 靠)
 #   mu/sd = 這項是同場 10 人平均的幾倍，取對數後的平均/標準差；w = 平常占全隊多少 (當權重)
 try:
     PROFILE = json.load(open(os.path.join(DATA_DIR, "champ_profile_v2.json"),
@@ -593,7 +595,7 @@ ARAM_MAPS = {12, 14}  # 嚎哭深淵、屠夫之橋：這兩張地圖上出現�
 NOT_ARAM = {"KINGPORO"}   # 魄羅王這類活動模式數字沒辦法比，不算
 LEVEL_MIN_PLAYERS = 200   # 看過這麼多位玩家 (90 天內) 之後，等級門檻改用自己看到的分布 (同樣的金字塔比例)
 LEVEL_PCT = [97, 90, 70, 25, 10]
-SCORE_VER = 3             # 評分算法版本：算法改了就加 1，存著的舊玩家分數會清掉 (不能跟新分數混著切門檻)
+SCORE_VER = 4             # 評分算法版本：算法改了就加 1，存著的舊玩家分數會清掉 (不能跟新分數混著切門檻)
 PLAYERS_KEEP = 5000       # 切門檻用的玩家分數只留最近這麼多位 (夠準了，檔案也不會一直變大)
 DIM_NAMES = ["輸出", "減免", "治療", "控制"]
 CHAMP_NAMES = {}          # 英雄 id -> 名字 (連上用戶端後讀，寫紀錄用)
@@ -879,6 +881,12 @@ def rel_score(diff, scale):
     return 10 * min(max(diff / scale, -1.0), 1.0)
 
 
+def death_score(deaths, game_avg, champ):
+    """死亡數：先除以整場 10 人平均 (大家都死很多的場次不吃虧)，再跟這隻英雄平常比 (要衝前面的英雄本來就容易死)"""
+    usual = PROFILE.get(champ, {}).get("d", 1.0)
+    return rel_score(usual - deaths / max(game_avg, 1), DEATH_SCALE)
+
+
 def near_edge(score, levels):
     """總分離任何一條等級界線不到 EDGE 分"""
     return any(abs(score - th) < EDGE for th, _ in levels[:-1])
@@ -958,6 +966,9 @@ def game_score(game, puuid):
         score += 20 if k > 15 else 10 if k > 10 else 5 if k > 5 else 0
     elif ks > 0.4:
         score += 10 if k > 15 else 5 if k > 10 else 2.5 if k > 5 else 0
+    # 死亡數：跟這隻英雄平常比
+    all_d = [p["stats"].get("deaths", 0) for p in game["participants"]]
+    score += death_score(d, sum(all_d) / len(all_d), str(me.get("championId")))
     # KDA 微調
     score += (k + a) / max(d, 1) - 2 + (k - d) / 5 * kp(s)
     dmg_, tank_, heal_, cc_ = roles(s)
