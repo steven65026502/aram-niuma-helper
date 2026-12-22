@@ -22,7 +22,7 @@ def print(*a):
     _print(time.strftime("%m-%d %H:%M:%S"), *a)
 
 # ===== 小視窗：讓沒有視窗的程式也看得出有沒有在跑 =====
-VERSION = "1.6.1"
+VERSION = "1.6.2"
 TITLE = "牛馬小幫手"
 REPO_URL = "https://github.com/steven65026502/aram-niuma-helper"
 FONT = "Microsoft JhengHei UI"
@@ -497,6 +497,7 @@ GAME_CACHE = {}       # gameId -> 整場資料 (比賽結束後不會變，可�
 DETAIL_POOL = ThreadPoolExecutor(4)   # 抓單場細節：最多 4 個同時
 PLAYER_POOL = ThreadPoolExecutor(1)   # 隊友一個一個算 (用戶端本來就是排隊處理，同時算反而讓第一個人更晚出來)
 RECENT_HOURS = 5     # 最近 5 小時算「近期」
+FEW_GAMES = 15       # 少於這麼多場才註明「只有 N 場」(扣掉一兩場重開場不影響準度，不用提)
 MIN_GAME_SEC = 300   # 不到 5 分鐘的是重開場 (有人沒連上)，不算分也不學習
 RECENT_STEP, RECENT_MAX = 0.1, 0.8   # 近期每場占 10%，最多 80% (只打一兩場時不會讓等級大跳)
 KP_SCALE, GOLD_SCALE = 0.15, 0.2     # 參團率高隊伍平均 15 個百分點、金錢高 20% 就拿滿 10 分 (低於平均照樣扣)
@@ -1050,7 +1051,7 @@ def format_line(nm, st, level=True, edge=True):
         return ("【未知】" if level else "") + f"{nm} 查無大亂鬥戰績"
     wan = lambda x: f"{x / 10000:.1f}萬"
     heal = f" 補{wan(st['heal'])}" if st["heal"] >= 3000 else ""
-    few = f" (只有{st['n']}場)" if st["n"] < GAMES else ""
+    few = f" (只有{st['n']}場)" if st["n"] < FEW_GAMES else ""
     mark = f"({st['edge']})" if edge and st["edge"] else ""
     body = (f"{nm} {st['score']:.0f}分{mark} KDA{st['kda']:.1f} "
             f"傷{wan(st['dmg'])} 坦{wan(st['tank'])}{heal} 控{st['cc']:.0f}秒{few}")
