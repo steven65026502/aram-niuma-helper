@@ -22,7 +22,7 @@ def print(*a):
     _print(time.strftime("%m-%d %H:%M:%S"), *a)
 
 # ===== 小視窗：讓沒有視窗的程式也看得出有沒有在跑 =====
-VERSION = "1.3"
+VERSION = "1.4"
 TITLE = "牛馬小幫手"
 REPO_URL = "https://github.com/steven65026502/aram-niuma-helper"
 FONT = "Microsoft JhengHei UI"
@@ -496,13 +496,16 @@ ARAM_MODES = {"ARAM", "KIWI"}   # 一般大亂鬥 (450) + 海克斯大亂鬥 (24
 GAME_CACHE = {}       # gameId -> 整場資料 (比賽結束後不會變，可以一直留著)
 DETAIL_POOL = ThreadPoolExecutor(4)   # 抓單場細節：最多 4 個同時
 PLAYER_POOL = ThreadPoolExecutor(1)   # 隊友一個一個算 (用戶端本來就是排隊處理，同時算反而讓第一個人更晚出來)
-RECENT_HOURS = 5     # 最近 5 小時的場次權重 80%，其餘 20%
-# 門檻用 2026-12-20 抓的 244 位大亂鬥玩家 (3,432 場) 總分分布校正 (發揮改成 ARAM PIG 做法之後重算)
-LEVELS = [(138, "通天代"),   # 前 3%
-          (132, "小代"),     # 前 3~10%
-          (122, "上等馬"),   # 前 10~30%
-          (110, "中等馬"),   # 中間 30~75%
-          (105, "下等馬"),   # 後 10~25%
+RECENT_HOURS = 5     # 最近 5 小時算「近期」
+RECENT_STEP, RECENT_MAX = 0.1, 0.8   # 近期每場占 10%，最多 80% (只打一兩場時不會讓等級大跳)
+CARRY_LOW, CARRY_HIGH = 0.2, 0.4     # 輸出占比 20% 以下金錢墊底不扣分，40% 以上全扣，中間照比例
+# 門檻原本用 244 位大亂鬥玩家 (3,432 場) 校正；2026-12-22 改評分後，用 31 位玩家 (477 場) 比對新舊總分換算，
+# 讓各等級的比例跟原本差不多 (樣本小，誤差約 ±2 分；看過 200 位玩家後會自動改用自己看到的分布)
+LEVELS = [(128, "通天代"),   # 前 3%
+          (125, "小代"),     # 前 3~10%
+          (118, "上等馬"),   # 前 10~30%
+          (112, "中等馬"),   # 中間 30~75%
+          (108, "下等馬"),   # 後 10~25%
           (-1e9, "牛馬")]    # 最後 10%
 
 
@@ -587,6 +590,7 @@ ARAM_MAPS = {12, 14}  # 嚎哭深淵、屠夫之橋：這兩張地圖上出現�
 NOT_ARAM = {"KINGPORO"}   # 魄羅王這類活動模式數字沒辦法比，不算
 LEVEL_MIN_PLAYERS = 200   # 看過這麼多位玩家 (90 天內) 之後，等級門檻改用自己看到的分布 (同樣的金字塔比例)
 LEVEL_PCT = [97, 90, 70, 25, 10]
+SCORE_VER = 2             # 評分算法版本：算法改了就加 1，存著的舊玩家分數會清掉 (不能跟新分數混著切門檻)
 PLAYERS_KEEP = 5000       # 切門檻用的玩家分數只留最近這麼多位 (夠準了，檔案也不會一直變大)
 DIM_NAMES = ["輸出", "減免", "治療", "控制"]
 CHAMP_NAMES = {}          # 英雄 id -> 名字 (連上用戶端後讀，寫紀錄用)
@@ -640,6 +644,8 @@ def _load_learned():
     L.setdefault("patch", PROFILE_PATCH)
     for k, v in (("seen", {}), ("champs", {}), ("modes", []), ("players", {})):
         L.setdefault(k, v)
+    if L.get("score_ver") != SCORE_VER:
+        L["players"], L["score_ver"] = {}, SCORE_VER
     if isinstance(L["seen"], list):   # v1.1 的格式：不分版本
         L["seen"] = {L["patch"]: [int(x) for x in L["seen"] if str(x).isdigit()]}
     for c, e in list(L["champs"].items()):
@@ -852,6 +858,34 @@ def team_perf(game, parts):
     return out
 
 
+def is_healer(w):
+    """補師：平常治療隊友占全隊 >= 30% 且平常輸出 < 18.5% = 索拉卡、娜米、索娜、巴德、姍娜這類
+    (妮菈(18.9%)、凱爾、鏡爪、菲歐拉這種會補人的 carry 不算)"""
+    return w[2] >= 0.30 and w[0] < 0.185
+
+
+def carry_degree(w):
+    """這隻英雄多像輸出角 0~1：輸出 ÷ (輸出 + 減免 + 控制)。
+    不放治療：菲歐拉、凱爾這種會補血的 carry 才不會被當成輔助"""
+    share = w[0] / max(w[0] + w[1] + w[3], 1e-9)
+    return min(max((share - CARRY_LOW) / (CARRY_HIGH - CARRY_LOW), 0.0), 1.0)
+
+
+def teamfight_score(kp_rank, ast_rank, healer):
+    """參團率和助攻排名：兩項高度重疊，只取高的一項加分，不重複算；參團率墊底照扣。
+    補師的助攻本來就多 (81% 的場次兩項都在隊上前 2 名，勝率卻跟別人一樣)，加分減半"""
+    top = {1: 10, 2: 5}
+    bonus = max(top.get(kp_rank, 0), top.get(ast_rank, 0))
+    return bonus * (0.5 if healer else 1) + {4: -5, 5: -10}.get(kp_rank, 0)
+
+
+def recent_weight(n_recent, n_old):
+    """近期場次占總分多少；至少跟直接平均一樣多 (舊場次很少時，不會反而讓那幾場占太重)"""
+    if not n_recent or not n_old:
+        return 1.0 if n_recent else 0.0
+    return max(min(RECENT_STEP * n_recent, RECENT_MAX), n_recent / (n_recent + n_old))
+
+
 def rank_of(values, mine):
     """mine 在隊上由大到小排第幾 (1~5)"""
     return sorted(values, reverse=True).index(mine) + 1
@@ -891,15 +925,13 @@ def game_score(game, puuid):
     elif s.get("tripleKills"):
         score += 5
     # 隊內排名：第1名 +10、第2名 +5；參團率和金錢墊底會扣分
-    r = rank_of([kp(t) for t in team], kp(s))
-    score += {1: 10, 2: 5, 4: -5, 5: -10}.get(r, 0)
-    r = rank_of([gold(t) for t in team], gold(s))
-    # 補師不扣金錢分 (原版是「輔助不扣」；大亂鬥沒有位置，用英雄判斷：
-    # 平常治療隊友占全隊 >= 30% 且平常輸出 < 18.5% = 索拉卡、娜米、索娜、巴德、姍娜這類；
-    #  妮菈(18.9%)、凱爾、鏡爪、菲歐拉這種會補人的 carry 不算)
     w = baseline(str(me.get("championId")))["w"]
-    healer = w[2] >= 0.30 and w[0] < 0.185
-    score += {1: 10, 2: 5}.get(r, 0) if healer else {1: 10, 2: 5, 4: -5, 5: -10}.get(r, 0)
+    healer = is_healer(w)
+    ast_ = [t.get("assists", 0) for t in team]
+    score += teamfight_score(rank_of([kp(t) for t in team], kp(s)), rank_of(ast_, a), healer)
+    r = rank_of([gold(t) for t in team], gold(s))
+    # 金錢墊底：越像輸出角扣越多；坦克、輔助本來錢就少，少扣或不扣 (原版是「輔助不扣」，大亂鬥沒有位置，用英雄判斷)
+    score += {1: 10, 2: 5}.get(r, 0) + {4: -5, 5: -10}.get(r, 0) * (0 if healer else carry_degree(w))
     # (ARAM 沒有視野和補刀意義，這兩項不算)
     # 原版的「傷害排名、金錢轉傷害比排名、傷害占比」只看輸出，補師和坦克會被低估
     # -> 換成「發揮」：跟同一隻英雄的平常水準比
@@ -907,16 +939,12 @@ def game_score(game, puuid):
     score += {1: 10, 2: 5}.get(r, 0)
     score += next((b for th, b in PERF_BONUS if perf >= th), PERF_PENALTY[1] if perf < PERF_PENALTY[0] else 0)
 
-    # 擊殺占比
+    # 擊殺占比 (原版最多 +40，坦克輔助很難拿到，減半)
     ks = k / team_kills
     if ks > 0.5:
-        score += 40 if k > 15 else 20 if k > 10 else 10 if k > 5 else 0
-    elif ks > 0.4:
         score += 20 if k > 15 else 10 if k > 10 else 5 if k > 5 else 0
-    # 助攻：改成隊內排名 (原版「助攻占比」在大亂鬥 64% 的人都拿得到，平均 +16 分，比其他項目加起來還多)
-    ast_ = lambda t: t.get("assists", 0)
-    r = rank_of([ast_(t) for t in team], ast_(s))
-    score += {1: 10, 2: 5}.get(r, 0)
+    elif ks > 0.4:
+        score += 10 if k > 15 else 5 if k > 10 else 2.5 if k > 5 else 0
     # KDA 微調
     score += (k + a) / max(d, 1) - 2 + (k - d) / 5 * kp(s)
     dmg_, tank_, heal_, cc_ = roles(s)
@@ -957,13 +985,14 @@ def stats_for(lcu, puuid):
     n = len(results)
     if n == 0:
         return None
-    # 最近 5 小時 80%、其他 20%；只有其中一種就直接平均
+    # 近期場次越多占越重；只有其中一種就直接平均
     cut = time.time() - RECENT_HOURS * 3600
     recent = [r["score"] for r in results if r["created"] >= cut]
     old = [r["score"] for r in results if r["created"] < cut]
     avg = lambda xs: sum(xs) / len(xs)
     if recent and old:
-        score = avg(recent) * 0.8 + avg(old) * 0.2
+        rw = recent_weight(len(recent), len(old))
+        score = avg(recent) * rw + avg(old) * (1 - rw)
     else:
         score = avg(recent or old)
     record_player(puuid, score)
