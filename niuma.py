@@ -22,7 +22,7 @@ def print(*a):
     _print(time.strftime("%m-%d %H:%M:%S"), *a)
 
 # ===== 小視窗：讓沒有視窗的程式也看得出有沒有在跑 =====
-VERSION = "1.4.1"
+VERSION = "1.5"
 TITLE = "牛馬小幫手"
 REPO_URL = "https://github.com/steven65026502/aram-niuma-helper"
 FONT = "Microsoft JhengHei UI"
@@ -499,14 +499,16 @@ PLAYER_POOL = ThreadPoolExecutor(1)   # 隊友一個一個算 (用戶端本來�
 RECENT_HOURS = 5     # 最近 5 小時算「近期」
 MIN_GAME_SEC = 300   # 不到 5 分鐘的是重開場 (有人沒連上)，不算分也不學習
 RECENT_STEP, RECENT_MAX = 0.1, 0.8   # 近期每場占 10%，最多 80% (只打一兩場時不會讓等級大跳)
+KP_SCALE, GOLD_SCALE = 0.15, 0.2     # 參團率高隊伍平均 15 個百分點、金錢高 20% 就拿滿 10 分 (低於平均照樣扣)
+EDGE = 1.0           # 離等級界線不到 1 分標「邊緣」(總分本身誤差約 4 分，等級只能當參考)
 CARRY_LOW, CARRY_HIGH = 0.2, 0.4     # 輸出占比 20% 以下金錢墊底不扣分，40% 以上全扣，中間照比例
 # 門檻原本用 244 位大亂鬥玩家 (3,432 場) 校正；2026-12-22 改評分後，用 31 位玩家 (477 場) 比對新舊總分換算，
 # 讓各等級的比例跟原本差不多 (樣本小，誤差約 ±2 分；看過 200 位玩家後會自動改用自己看到的分布)
-LEVELS = [(128, "通天代"),   # 前 3%
-          (125, "小代"),     # 前 3~10%
-          (118, "上等馬"),   # 前 10~30%
-          (112, "中等馬"),   # 中間 30~75%
-          (108, "下等馬"),   # 後 10~25%
+LEVELS = [(125, "通天代"),   # 前 3%
+          (122, "小代"),     # 前 3~10%
+          (115, "上等馬"),   # 前 10~30%
+          (109, "中等馬"),   # 中間 30~75%
+          (106, "下等馬"),   # 後 10~25%
           (-1e9, "牛馬")]    # 最後 10%
 
 
@@ -591,7 +593,7 @@ ARAM_MAPS = {12, 14}  # 嚎哭深淵、屠夫之橋：這兩張地圖上出現�
 NOT_ARAM = {"KINGPORO"}   # 魄羅王這類活動模式數字沒辦法比，不算
 LEVEL_MIN_PLAYERS = 200   # 看過這麼多位玩家 (90 天內) 之後，等級門檻改用自己看到的分布 (同樣的金字塔比例)
 LEVEL_PCT = [97, 90, 70, 25, 10]
-SCORE_VER = 2             # 評分算法版本：算法改了就加 1，存著的舊玩家分數會清掉 (不能跟新分數混著切門檻)
+SCORE_VER = 3             # 評分算法版本：算法改了就加 1，存著的舊玩家分數會清掉 (不能跟新分數混著切門檻)
 PLAYERS_KEEP = 5000       # 切門檻用的玩家分數只留最近這麼多位 (夠準了，檔案也不會一直變大)
 DIM_NAMES = ["輸出", "減免", "治療", "控制"]
 CHAMP_NAMES = {}          # 英雄 id -> 名字 (連上用戶端後讀，寫紀錄用)
@@ -872,12 +874,14 @@ def carry_degree(w):
     return min(max((share - CARRY_LOW) / (CARRY_HIGH - CARRY_LOW), 0.0), 1.0)
 
 
-def teamfight_score(kp_rank, ast_rank, healer):
-    """參團率和助攻排名：兩項高度重疊，只取高的一項加分，不重複算；參團率墊底照扣。
-    補師的助攻本來就多 (81% 的場次兩項都在隊上前 2 名，勝率卻跟別人一樣)，加分減半"""
-    top = {1: 10, 2: 5}
-    bonus = max(top.get(kp_rank, 0), top.get(ast_rank, 0))
-    return bonus * (0.5 if healer else 1) + {4: -5, 5: -10}.get(kp_rank, 0)
+def rel_score(diff, scale):
+    """跟隊伍平均差多少換成 -10~+10 分，照差距連續算 (用排名的話，只差一點也會跳 5 分)"""
+    return 10 * min(max(diff / scale, -1.0), 1.0)
+
+
+def near_edge(score, levels):
+    """總分離任何一條等級界線不到 EDGE 分"""
+    return any(abs(score - th) < EDGE for th, _ in levels[:-1])
 
 
 def recent_weight(n_recent, n_old):
@@ -931,14 +935,16 @@ def game_score(game, puuid):
         score += 10
     elif s.get("tripleKills"):
         score += 5
-    # 隊內排名：第1名 +10、第2名 +5；參團率和金錢墊底會扣分
+    # 參團率、金錢：跟隊伍平均比
     w = baseline(str(me.get("championId")))["w"]
     healer = is_healer(w)
-    ast_ = [t.get("assists", 0) for t in team]
-    score += teamfight_score(rank_of([kp(t) for t in team], kp(s)), rank_of(ast_, a), healer)
-    r = rank_of([gold(t) for t in team], gold(s))
-    # 金錢墊底：越像輸出角扣越多；坦克、輔助本來錢就少，少扣或不扣 (原版是「輔助不扣」，大亂鬥沒有位置，用英雄判斷)
-    score += {1: 10, 2: 5}.get(r, 0) + {4: -5, 5: -10}.get(r, 0) * (0 if healer else carry_degree(w))
+    kps, golds = [kp(t) for t in team], [gold(t) for t in team]
+    # 參團率：補師的助攻本來就多，加分減半 (助攻排名跟參團率高度重疊，不另外算)
+    r = rel_score(kp(s) - sum(kps) / len(kps), KP_SCALE)
+    score += r * 0.5 if healer and r > 0 else r
+    # 金錢：低於平均時，越像輸出角扣越多；坦克、輔助本來錢就少，少扣或不扣 (原版是「輔助不扣」，大亂鬥沒有位置，用英雄判斷)
+    r = rel_score(gold(s) / max(sum(golds) / len(golds), 1) - 1, GOLD_SCALE)
+    score += r if r > 0 else r * (0 if healer else carry_degree(w))
     # (ARAM 沒有視野和補刀意義，這兩項不算)
     # 原版的「傷害排名、金錢轉傷害比排名、傷害占比」只看輸出，補師和坦克會被低估
     # -> 換成「發揮」：跟同一隻英雄的平常水準比
@@ -1003,10 +1009,11 @@ def stats_for(lcu, puuid):
     else:
         score = avg(recent or old)
     record_player(puuid, score)
-    label = next(name for th, name in current_levels() if score >= th)
+    levels = current_levels()
+    label = next(name for th, name in levels if score >= th)
     k = sum(r["k"] for r in results); d = sum(r["d"] for r in results); a = sum(r["a"] for r in results)
     return dict(n=n, wr=sum(r["win"] for r in results) / n * 100, kda=(k + a) / max(d, 1),
-                k=k / n, d=d / n, a=a / n, score=score, label=label,
+                k=k / n, d=d / n, a=a / n, score=score, label=label, edge=near_edge(score, levels),
                 perf=sum(r["perf"] for r in results) / n,
                 **{f: sum(r[f] for r in results) / n for f in ("dmg", "tank", "heal", "cc")})
 
@@ -1022,7 +1029,7 @@ def name_of(lcu, member):
     return member.get("gameName") or f"玩家{member.get('cellId', '?')}"
 
 
-def format_line(nm, st, level=True):
+def format_line(nm, st, level=True, edge=True):
     """一位隊友一行。勝率在大亂鬥幾乎是雜訊 (驗證過預測不了任何東西)，改顯示場均實際數字。
     選角時間短，一行要短：傷=對英雄傷害 坦=減免傷害 補=治療隊友(不是補師就不顯示) 控=控制秒數"""
     if not st:
@@ -1030,7 +1037,8 @@ def format_line(nm, st, level=True):
     wan = lambda x: f"{x / 10000:.1f}萬"
     heal = f" 補{wan(st['heal'])}" if st["heal"] >= 3000 else ""
     few = f" (只有{st['n']}場)" if st["n"] < GAMES else ""
-    body = (f"{nm} {st['score']:.0f}分 KDA{st['kda']:.1f} "
+    mark = "(邊緣)" if edge and st["edge"] else ""
+    body = (f"{nm} {st['score']:.0f}分{mark} KDA{st['kda']:.1f} "
             f"傷{wan(st['dmg'])} 坦{wan(st['tank'])}{heal} 控{st['cc']:.0f}秒{few}")
     return f"【{st['label']}】{body}" if level else body
 
@@ -1098,7 +1106,7 @@ def send_team(lcu, done, ui):
             ui.board_add(nm, st)
             msg = format_line(nm, st)
         else:
-            msg = format_line(nm, st, level=(mode == "chat_full"))
+            msg = format_line(nm, st, level=(mode == "chat_full"), edge=(mode == "chat_full"))
             lcu.req("POST", f"/lol-chat/v1/conversations/{conv}/messages", {"body": msg, "type": "chat"})
             time.sleep(SEND_DELAY)
         done.add(pu)
