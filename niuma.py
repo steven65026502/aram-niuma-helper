@@ -22,7 +22,7 @@ def print(*a):
     _print(time.strftime("%m-%d %H:%M:%S"), *a)
 
 # ===== 小視窗：讓沒有視窗的程式也看得出有沒有在跑 =====
-VERSION = "1.4"
+VERSION = "1.4.1"
 TITLE = "牛馬小幫手"
 REPO_URL = "https://github.com/steven65026502/aram-niuma-helper"
 FONT = "Microsoft JhengHei UI"
@@ -497,6 +497,7 @@ GAME_CACHE = {}       # gameId -> 整場資料 (比賽結束後不會變，可�
 DETAIL_POOL = ThreadPoolExecutor(4)   # 抓單場細節：最多 4 個同時
 PLAYER_POOL = ThreadPoolExecutor(1)   # 隊友一個一個算 (用戶端本來就是排隊處理，同時算反而讓第一個人更晚出來)
 RECENT_HOURS = 5     # 最近 5 小時算「近期」
+MIN_GAME_SEC = 300   # 不到 5 分鐘的是重開場 (有人沒連上)，不算分也不學習
 RECENT_STEP, RECENT_MAX = 0.1, 0.8   # 近期每場占 10%，最多 80% (只打一兩場時不會讓等級大跳)
 CARRY_LOW, CARRY_HIGH = 0.2, 0.4     # 輸出占比 20% 以下金錢墊底不扣分，40% 以上全扣，中間照比例
 # 門檻原本用 244 位大亂鬥玩家 (3,432 場) 校正；2026-12-22 改評分後，用 31 位玩家 (477 場) 比對新舊總分換算，
@@ -886,6 +887,12 @@ def recent_weight(n_recent, n_old):
     return max(min(RECENT_STEP * n_recent, RECENT_MAX), n_recent / (n_recent + n_old))
 
 
+def is_remake(game):
+    """重開場；沒有時間資料的不當成重開場"""
+    sec = game.get("gameDuration")
+    return sec is not None and sec < MIN_GAME_SEC
+
+
 def rank_of(values, mine):
     """mine 在隊上由大到小排第幾 (1~5)"""
     return sorted(values, reverse=True).index(mine) + 1
@@ -978,7 +985,7 @@ def stats_for(lcu, puuid):
         return GAME_CACHE[gid]
 
     # 20 場同時抓 (DETAIL_POOL 限制全部加起來最多 6 個請求同時進行)
-    details = [d for d in DETAIL_POOL.map(fetch, [g["gameId"] for g in aram]) if d]
+    details = [d for d in DETAIL_POOL.map(fetch, [g["gameId"] for g in aram]) if d and not is_remake(d)]
     for d in details:   # 每場 10 個人的數字順便拿來更新英雄的平常水準
         learn_game(d)
     results = [gs for gs in (game_score(d, puuid) for d in details) if gs]
