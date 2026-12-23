@@ -22,7 +22,7 @@ def print(*a):
     _print(time.strftime("%m-%d %H:%M:%S"), *a)
 
 # ===== 小視窗：讓沒有視窗的程式也看得出有沒有在跑 =====
-VERSION = "1.6.2"
+VERSION = "1.6.3"
 TITLE = "牛馬小幫手"
 REPO_URL = "https://github.com/steven65026502/aram-niuma-helper"
 FONT = "Microsoft JhengHei UI"
@@ -502,7 +502,8 @@ MIN_GAME_SEC = 300   # 不到 5 分鐘的是重開場 (有人沒連上)，不算
 RECENT_STEP, RECENT_MAX = 0.1, 0.8   # 近期每場占 10%，最多 80% (只打一兩場時不會讓等級大跳)
 KP_SCALE, GOLD_SCALE = 0.15, 0.2     # 參團率高隊伍平均 15 個百分點、金錢高 20% 就拿滿 10 分 (低於平均照樣扣)
 DEATH_SCALE = 0.5    # 死亡數比這隻英雄平常多 (少) 整場平均的一半，就扣 (加) 滿 10 分
-EDGE = 1.0           # 離等級界線不到 1 分就註明「差一點升／掉到哪一級」(總分本身誤差約 4 分，等級只能當參考)
+EDGE = 1.0           # 離等級界線不到 1 分就註明「差一點升／掉到哪一級」(總分本身的誤差大約 ±8 分，等級只能當參考)
+SHRINK_K, SCORE_MEAN = 8, 112        # 不到 GAMES 場就往一般玩家的平均靠 (245 位玩家估的；打滿 20 場不變)
 CARRY_LOW, CARRY_HIGH = 0.2, 0.4     # 輸出占比 20% 以下金錢墊底不扣分，40% 以上全扣，中間照比例
 # 門檻原本用 244 位大亂鬥玩家 (3,432 場) 校正；2026-12-22 改評分後，用 31 位玩家 (477 場) 比對新舊總分換算，
 # 讓各等級的比例跟原本差不多 (樣本小，誤差約 ±2 分；看過 200 位玩家後會自動改用自己看到的分布)
@@ -903,6 +904,12 @@ def recent_weight(n_recent, n_old):
     return max(min(RECENT_STEP * n_recent, RECENT_MAX), n_recent / (n_recent + n_old))
 
 
+def shrink_score(score, n):
+    """場數少的分數很不準，往平均靠：3 場只留約 4 成的差距，10 場約 8 成，打滿 GAMES 場不變"""
+    keep = min(n / (n + SHRINK_K) * (GAMES + SHRINK_K) / GAMES, 1.0)
+    return SCORE_MEAN + (score - SCORE_MEAN) * keep
+
+
 def is_remake(game):
     """重開場；沒有時間資料的不當成重開場"""
     sec = game.get("gameDuration")
@@ -1023,6 +1030,7 @@ def stats_for(lcu, puuid):
         score = avg(recent) * rw + avg(old) * (1 - rw)
     else:
         score = avg(recent or old)
+    score = shrink_score(score, n)
     record_player(puuid, score)
     levels = current_levels()
     label = next(name for th, name in levels if score >= th)
@@ -1086,13 +1094,39 @@ def queue_is_aram(lcu):
     return False
 
 
-def send_team(lcu, done, ui):
+def warm_up(lcu, puuid):
+    """先抓一次戰績，用戶端和 GAME_CACHE 都會記住，進選角時就不用等"""
+    t0 = time.time()
+    try:
+        if stats_for(lcu, puuid):
+            print(f"房間裡先抓好一位的戰績 ({time.time() - t0:.1f}s)")
+    except Exception as e:
+        print("先抓戰績失敗，進選角再抓:", e)
+
+
+def prefetch_lobby(lcu, warmed):
+    """在大亂鬥房間或排隊時，先抓自己和隊友 (陌生人要進選角才知道是誰)。warmed 記錄這次房間抓過的人"""
+    try:
+        lobby = lcu.get("/lol-lobby/v2/lobby") or {}
+    except Exception:
+        return
+    if (lobby.get("gameConfig") or {}).get("gameMode") not in ARAM_MODES:
+        return
+    for m in lobby.get("members") or []:
+        pu = m.get("puuid")
+        if pu and pu not in warmed:
+            warmed.add(pu)
+            PLAYER_POOL.submit(warm_up, lcu, pu)
+
+
+def send_team(lcu, done, ui, warmed=()):
     """隊友一個一個算，算好一個就顯示 (或發) 一個。done 記錄這場已經處理過的人，重試時不會重複。
     全部完成回傳 True。"""
     t0 = time.time()
     mode = SETTINGS["show"]
     sess = lcu.get("/lol-champ-select/v1/session")
     todo = [m for m in sess.get("myTeam", []) if m.get("puuid") and m["puuid"] not in done]
+    todo.sort(key=lambda m: m["puuid"] not in warmed)   # 房間裡抓好的先出來
     # 先開始算，等聊天室的時間順便用掉
     futs = {PLAYER_POOL.submit(info_for, lcu, m): m["puuid"] for m in todo}
     conv = None
@@ -1156,7 +1190,7 @@ def main():
             print("注意：視窗開不起來，「只給自己看」的小視窗不會出現")
         # 不擋住主程式：視窗 8 秒後自己關
         threading.Thread(target=popup, daemon=True, args=(startup_text(), 8)).start()
-    lcu, sent_for, cur_key, done, is_aram, board = None, None, None, set(), None, False
+    lcu, sent_for, cur_key, done, is_aram, board, warmed = None, None, None, set(), None, False, set()
     while True:
         try:
             if lcu is None:
@@ -1175,6 +1209,10 @@ def main():
             if board and phase != "ChampSelect":   # 遊戲開始或有人秒退：小視窗收起來
                 ui.board_close()
                 board = False
+            if phase in ("Lobby", "Matchmaking"):
+                prefetch_lobby(lcu, warmed)
+            elif phase not in ("ReadyCheck", "ChampSelect"):   # 打完一場戰績就變了，下次回房間重抓
+                warmed.clear()
             if phase == "ReadyCheck" and SETTINGS["auto_accept"]:
                 lcu.req("POST", "/lol-matchmaking/v1/ready-check/accept")
                 print("已自動接受對戰")
@@ -1196,7 +1234,7 @@ def main():
                         if SETTINGS["show"] == "self" and not board:
                             ui.board_open(sum(1 for m in sess.get("myTeam", []) if m.get("puuid")))
                             board = True
-                        if send_team(lcu, done, ui):
+                        if send_team(lcu, done, ui, warmed):
                             sent_for = key  # 全部完成才記住，中途失敗下一輪只補沒處理的人
                             save_learned()
             nap(2)
