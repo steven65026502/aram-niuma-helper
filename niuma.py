@@ -22,7 +22,7 @@ def print(*a):
     _print(time.strftime("%m-%d %H:%M:%S"), *a)
 
 # ===== 小視窗：讓沒有視窗的程式也看得出有沒有在跑 =====
-VERSION = "1.6.5"
+VERSION = "1.6.6"
 TITLE = "牛馬小幫手"
 REPO_URL = "https://github.com/steven65026502/aram-niuma-helper"
 FONT = "Microsoft JhengHei UI"
@@ -496,10 +496,8 @@ ARAM_MODES = {"ARAM", "KIWI"}   # 一般大亂鬥 (450) + 海克斯大亂鬥 (24
 GAME_CACHE = {}       # gameId -> 整場資料 (比賽結束後不會變，可以一直留著)
 DETAIL_POOL = ThreadPoolExecutor(4)   # 抓單場細節：最多 4 個同時
 PLAYER_POOL = ThreadPoolExecutor(1)   # 隊友一個一個算 (用戶端本來就是排隊處理，同時算反而讓第一個人更晚出來)
-RECENT_HOURS = 5     # 最近 5 小時算「近期」
 FEW_GAMES = 15       # 少於這麼多場才註明「只有 N 場」(扣掉一兩場重開場不影響準度，不用提)
 MIN_GAME_SEC = 300   # 不到 5 分鐘的是重開場 (有人沒連上)，不算分也不學習
-RECENT_STEP, RECENT_MAX = 0.1, 0.8   # 近期每場占 10%，最多 80% (只打一兩場時不會讓等級大跳)
 KP_SCALE, GOLD_SCALE = 0.15, 0.2     # 參團率高隊伍平均 15 個百分點、金錢高 20% 就拿滿 10 分 (低於平均照樣扣)
 DEATH_SCALE = 0.5    # 死亡數比這隻英雄平常多 (少) 整場平均的一半，就扣 (加) 滿 10 分
 EDGE = 1.0           # 離等級界線不到 1 分就註明「差一點升／掉到哪一級」(總分本身的誤差大約 ±8 分，等級只能當參考)
@@ -595,7 +593,7 @@ ARAM_MAPS = {12, 14}  # 嚎哭深淵、屠夫之橋：這兩張地圖上出現�
 NOT_ARAM = {"KINGPORO"}   # 魄羅王這類活動模式數字沒辦法比，不算
 LEVEL_MIN_PLAYERS = 200   # 看過這麼多位玩家 (90 天內) 之後，等級門檻改用自己看到的分布 (同樣的金字塔比例)
 LEVEL_PCT = [95, 75, 25, 5]     # 跟 LEVELS 一一對應，要改一起改
-SCORE_VER = 4             # 評分算法版本：算法改了就加 1，存著的舊玩家分數會清掉 (不能跟新分數混著切門檻)
+SCORE_VER = 5             # 評分算法版本：算法改了就加 1，存著的舊玩家分數會清掉 (不能跟新分數混著切門檻)
 PLAYERS_KEEP = 5000       # 切門檻用的玩家分數只留最近這麼多位 (夠準了，檔案也不會一直變大)
 DIM_NAMES = ["輸出", "減免", "治療", "控制"]
 CHAMP_NAMES = {}          # 英雄 id -> 名字 (連上用戶端後讀，寫紀錄用)
@@ -895,13 +893,6 @@ def near_edge(score, levels):
     return f"差一點掉到{levels[i + 1][1]}" if score >= levels[i][0] else f"差一點升{levels[i][1]}"
 
 
-def recent_weight(n_recent, n_old):
-    """近期場次占總分多少；至少跟直接平均一樣多 (舊場次很少時，不會反而讓那幾場占太重)"""
-    if not n_recent or not n_old:
-        return 1.0 if n_recent else 0.0
-    return max(min(RECENT_STEP * n_recent, RECENT_MAX), n_recent / (n_recent + n_old))
-
-
 def shrink_score(score, n):
     """場數少的分數很不準，往平均靠：3 場只留約 4 成的差距，10 場約 8 成，打滿 GAMES 場不變"""
     keep = min(n / (n + SHRINK_K) * (GAMES + SHRINK_K) / GAMES, 1.0)
@@ -1018,16 +1009,8 @@ def stats_for(lcu, puuid):
     n = len(results)
     if n == 0:
         return None
-    # 近期場次越多占越重；只有其中一種就直接平均
-    cut = time.time() - RECENT_HOURS * 3600
-    recent = [r["score"] for r in results if r["created"] >= cut]
-    old = [r["score"] for r in results if r["created"] < cut]
-    avg = lambda xs: sum(xs) / len(xs)
-    if recent and old:
-        rw = recent_weight(len(recent), len(old))
-        score = avg(recent) * rw + avg(old) * (1 - rw)
-    else:
-        score = avg(recent or old)
+    # 每場一樣重：344 位玩家測過，最近的場次加重，預測下一場反而比較不準
+    score = sum(r["score"] for r in results) / n
     score = shrink_score(score, n)
     record_player(puuid, score)
     levels = current_levels()
